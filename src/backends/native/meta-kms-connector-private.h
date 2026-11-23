@@ -41,6 +41,7 @@ typedef enum _MetaKmsConnectorProp
   META_KMS_CONNECTOR_PROP_HDR_OUTPUT_METADATA,
   META_KMS_CONNECTOR_PROP_BROADCAST_RGB,
   META_KMS_CONNECTOR_PROP_VRR_CAPABLE,
+  META_KMS_CONNECTOR_PROP_ABM,
   META_KMS_CONNECTOR_N_PROPS
 } MetaKmsConnectorProp;
 
@@ -142,6 +143,8 @@ void meta_kms_connector_disable_in_impl (MetaKmsConnector *connector);
 
 MetaKmsResourceChanges meta_kms_connector_predict_state_in_impl (MetaKmsConnector *connector,
                                                                MetaKmsUpdate    *update);
+
+MetaKmsResourceChanges meta_kms_connector_run_probes_in_impl (MetaKmsConnector *connector);
 
 MetaKmsConnector * meta_kms_connector_new (MetaKmsImplDevice *impl_device,
                                            drmModeConnector  *drm_connector,
