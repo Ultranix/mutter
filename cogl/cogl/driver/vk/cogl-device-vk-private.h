@@ -88,8 +88,21 @@ struct _CoglVkDevice
   VkPhysicalDevice physical_device;
   VkPhysicalDeviceLimits limits;
   VkDevice device;
+  /* Instance/device API version in use, at most Vulkan 1.3. */
+  uint32_t api_version;
+  /* Only the thread running the Cogl context may submit to graphics_queue. */
   uint32_t graphics_queue_family;
   VkQueue graphics_queue;
+  /* A compute-only family when the GPU has one, else a second queue of the
+   * graphics family, else graphics_queue itself.
+   */
+  uint32_t compute_queue_family;
+  VkQueue compute_queue;
+  gboolean has_dedicated_async_compute;
+  /* A transfer-only family when the GPU has one, else graphics_queue. */
+  uint32_t transfer_queue_family;
+  VkQueue transfer_queue;
+  gboolean has_dedicated_transfer;
 
   /* Borrowed driver pointer used to finish the current pass before destroying
    * images or views referenced by its command buffer.
@@ -142,6 +155,15 @@ struct _CoglVkDevice
    */
   gboolean has_push_descriptor;
   gboolean has_global_priority;
+  /* Vulkan 1.3 core features; FALSE on older drivers. */
+  gboolean has_synchronization2;
+  gboolean has_dynamic_rendering;
+  /* runtimeDescriptorArray, partiallyBound, non-uniform sampled image index. */
+  gboolean has_descriptor_indexing;
+  /* Sampled images may be updated after bind and while pending. */
+  gboolean has_descriptor_update_after_bind;
+  /* Largest update-after-bind sampled image array a stage can see. */
+  uint32_t max_bindless_sampled_images;
   VkPipelineCache pipeline_cache;
   gboolean has_calibrated_timestamps;
 
@@ -186,6 +208,11 @@ struct _CoglVkDevice
   CoglVkGetDeviceFaultInfoEXT vkGetDeviceFaultInfoEXT;
   /* VK_KHR_push_descriptor; NULL when the extension is absent. */
   PFN_vkCmdPushDescriptorSetKHR vkCmdPushDescriptorSetKHR;
+  /* NULL unless has_synchronization2 / has_dynamic_rendering. */
+  PFN_vkCmdPipelineBarrier2 vkCmdPipelineBarrier2;
+  PFN_vkQueueSubmit2 vkQueueSubmit2;
+  PFN_vkCmdBeginRendering vkCmdBeginRendering;
+  PFN_vkCmdEndRendering vkCmdEndRendering;
 };
 
 CoglVkDevice * cogl_vk_device_new (int      drm_fd,
