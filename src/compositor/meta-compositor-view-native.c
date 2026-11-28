@@ -171,14 +171,34 @@ find_candidate (MetaCompositorView *compositor_view,
       return NULL;
     }
 
-  if (!G_APPROX_VALUE (actor_box.x1, view_rect.x,
-                       CLUTTER_COORDINATE_EPSILON) ||
-      !G_APPROX_VALUE (actor_box.y1, view_rect.y,
-                       CLUTTER_COORDINATE_EPSILON) ||
-      !G_APPROX_VALUE (actor_box.x2, view_rect.x + view_rect.width,
-                       CLUTTER_COORDINATE_EPSILON) ||
-      !G_APPROX_VALUE (actor_box.y2, view_rect.y + view_rect.height,
-                       CLUTTER_COORDINATE_EPSILON))
+  /* Fullscreen direct scanout requires an exact view match. With
+   * MUTTER_OVERLAY_SCANOUT=1, a client that is merely contained in the
+   * view may still be placed on a DRM overlay plane. */
+  if (g_strcmp0 (g_getenv ("MUTTER_OVERLAY_SCANOUT"), "1") == 0)
+    {
+      if (actor_box.x1 < view_rect.x - CLUTTER_COORDINATE_EPSILON ||
+          actor_box.y1 < view_rect.y - CLUTTER_COORDINATE_EPSILON ||
+          actor_box.x2 > view_rect.x + view_rect.width + CLUTTER_COORDINATE_EPSILON ||
+          actor_box.y2 > view_rect.y + view_rect.height + CLUTTER_COORDINATE_EPSILON)
+        {
+          meta_topic (META_DEBUG_RENDER,
+                      "No %s candidate: paint-box (%f,%f,%f,%f) is outside "
+                      "stage-view layout (%d,%d,%d,%d)",
+                      topic,
+                      actor_box.x1, actor_box.y1,
+                      actor_box.x2 - actor_box.x1, actor_box.y2 - actor_box.y1,
+                      view_rect.x, view_rect.y, view_rect.width, view_rect.height);
+          return NULL;
+        }
+    }
+  else if (!G_APPROX_VALUE (actor_box.x1, view_rect.x,
+                            CLUTTER_COORDINATE_EPSILON) ||
+           !G_APPROX_VALUE (actor_box.y1, view_rect.y,
+                            CLUTTER_COORDINATE_EPSILON) ||
+           !G_APPROX_VALUE (actor_box.x2, view_rect.x + view_rect.width,
+                            CLUTTER_COORDINATE_EPSILON) ||
+           !G_APPROX_VALUE (actor_box.y2, view_rect.y + view_rect.height,
+                            CLUTTER_COORDINATE_EPSILON))
     {
       meta_topic (META_DEBUG_RENDER,
                   "No %s candidate: paint-box (%f,%f,%f,%f) does "

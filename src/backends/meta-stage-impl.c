@@ -808,22 +808,65 @@ meta_stage_impl_redraw_view (ClutterStageWindow *stage_window,
   scanout = clutter_stage_view_take_scanout (stage_view);
   if (scanout)
     {
-      g_autoptr (GError) error = NULL;
+      gboolean try_scanout = TRUE;
 
-      if (meta_stage_impl_scanout_view (stage_impl,
-                                        stage_view,
-                                        scanout,
-                                        frame,
-                                        &error))
+      /* Overlay planes only replace compositing when every damaged region
+       * falls inside the client. Primary (fullscreen) scanout keeps the
+       * previous unconditional behavior. */
+      if (cogl_scanout_get_plane_id (scanout) != 0)
         {
-          clutter_stage_view_accumulate_redraw_clip (stage_view);
-          return;
+          const MtkRegion *redraw_clip;
+          MtkRectangle redraw_clip_rect;
+          MtkRectangle scanout_rect;
+          MtkRectangle view_rect;
+          float view_scale;
+          MtkRectangle redraw_in_fb;
+
+          redraw_clip = clutter_stage_view_peek_redraw_clip (stage_view);
+          if (redraw_clip)
+            redraw_clip_rect = mtk_region_get_extents (redraw_clip);
+          else
+            clutter_stage_view_get_layout (stage_view, &redraw_clip_rect);
+
+          clutter_stage_view_get_layout (stage_view, &view_rect);
+          view_scale = clutter_stage_view_get_scale (stage_view);
+          redraw_in_fb = (MtkRectangle) {
+            .x = (int) roundf ((redraw_clip_rect.x - view_rect.x) * view_scale),
+            .y = (int) roundf ((redraw_clip_rect.y - view_rect.y) * view_scale),
+            .width = (int) roundf (redraw_clip_rect.width * view_scale),
+            .height = (int) roundf (redraw_clip_rect.height * view_scale),
+          };
+
+          cogl_scanout_get_dst_rect (scanout, &scanout_rect);
+          try_scanout = mtk_rectangle_contains_rect (&scanout_rect,
+                                                     &redraw_in_fb);
+          if (!try_scanout)
+            {
+              meta_topic (META_DEBUG_RENDER,
+                          "Skipping overlay scanout: redraw clip exceeds "
+                          "scanout area");
+            }
         }
 
-      if (!g_error_matches (error,
-                            COGL_SCANOUT_ERROR,
-                            COGL_SCANOUT_ERROR_INHIBITED))
-        g_warning ("Failed to scan out client buffer: %s", error->message);
+      if (try_scanout)
+        {
+          g_autoptr (GError) error = NULL;
+
+          if (meta_stage_impl_scanout_view (stage_impl,
+                                            stage_view,
+                                            scanout,
+                                            frame,
+                                            &error))
+            {
+              clutter_stage_view_accumulate_redraw_clip (stage_view);
+              return;
+            }
+
+          if (!g_error_matches (error,
+                                COGL_SCANOUT_ERROR,
+                                COGL_SCANOUT_ERROR_INHIBITED))
+            g_warning ("Failed to scan out client buffer: %s", error->message);
+        }
     }
 
   meta_stage_impl_redraw_view_primary (stage_impl, stage_view, frame);
