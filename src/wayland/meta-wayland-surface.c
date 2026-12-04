@@ -26,6 +26,9 @@
 #include <wayland-server.h>
 
 #include "backends/meta-cursor-tracker-private.h"
+#ifdef HAVE_VULKAN
+#include "backends/meta-tile-vk.h"
+#endif
 #include "clutter/clutter.h"
 #include "cogl/cogl.h"
 #include "fifo-v1-server-protocol.h"
@@ -1749,6 +1752,9 @@ meta_wayland_surface_update_outputs (MetaWaylandSurface *surface)
 void
 meta_wayland_surface_notify_unmapped (MetaWaylandSurface *surface)
 {
+#ifdef HAVE_VULKAN
+  meta_tile_vk_disarm_syncobj_bypass ((uint64_t) (uintptr_t) surface);
+#endif
   g_signal_emit (surface, surface_signals[SURFACE_UNMAPPED], 0);
 }
 

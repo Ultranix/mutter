@@ -6,6 +6,9 @@
 #include "tests/cogl-test-utils.h"
 #include "rt-engine/rt_compositor.h"
 
+#include <sys/eventfd.h>
+#include <unistd.h>
+
 typedef struct
 {
   GThread *owner;
@@ -147,7 +150,116 @@ test_device_recovery (void)
     }
 }
 
+typedef struct
+{
+  RtCompositor *rt;
+  int bypass_signal_fd;
+} M5HelperCtx;
+
+static gpointer
+m5_input_and_gpu_helper (gpointer data)
+{
+  M5HelperCtx *ctx = data;
+
+  for (int i = 0; i < 6; i++)
+    {
+      g_usleep (5000);
+      rt_compositor_add_late_latch_delta (ctx->rt, 4.0f, 2.0f);
+      if (i == 3 && ctx->bypass_signal_fd >= 0)
+        {
+          uint64_t one = 1;
+          ssize_t r = write (ctx->bypass_signal_fd, &one, sizeof (one));
+          (void) r;
+        }
+    }
+  return NULL;
+}
+
+static void
+test_m5_stall_immunity (void)
+{
+  CoglVkSharedContext shared;
+  RtCompositor *rt;
+
+  g_assert_true (cogl_vk_get_shared_context (test_ctx, &shared));
+  if (!shared.has_indexing || !shared.has_sync2 || !shared.has_dynamic_rendering)
+    {
+      g_test_skip ("Tile Vulkan capabilities unavailable");
+      return;
+    }
+
+  TileVkDevice device = {
+    .physical_device = shared.physical_device,
+    .update_after_bind = shared.has_update_after_bind,
+    .device = shared.device,
+    .graphics_family = shared.graphics_queue_family,
+    .graphics_queue = shared.graphics_queue,
+    .begin_rendering = shared.begin_rendering,
+    .end_rendering = shared.end_rendering,
+    .submit2 = shared.submit2,
+    .barrier2 = shared.barrier2,
+  };
+  g_assert_cmpint (rt_compositor_new (&device, false, false, &rt), ==, VK_SUCCESS);
+
+  /* Publish one base snapshot so RT thread holds an active geometry copy. */
+  ImmutableSceneSnapshot *packet = rt_compositor_begin (rt);
+  g_assert_nonnull (packet);
+  packet->sequence_id = 1;
+  packet->viewport_width = 1920;
+  packet->viewport_height = 1080;
+  packet->layer_count = 1;
+  packet->layers[0].surface_id = 0x1234;
+  packet->layers[0].gpu.dst_rect[0] = 100.0f;
+  packet->layers[0].gpu.dst_rect[1] = 100.0f;
+  packet->layers[0].gpu.dst_rect[2] = 800.0f;
+  packet->layers[0].gpu.dst_rect[3] = 600.0f;
+  packet->layers[0].gpu.opacity = 1.0f;
+  packet->layers[0].gpu.flags = TILE_LAYER_FLAG_OPAQUE;
+  rt_compositor_publish (rt, packet);
+
+  gint64 deadline = g_get_monotonic_time () + G_USEC_PER_SEC;
+  while (rt_compositor_get_stats (rt).last_sequence != 1 &&
+         g_get_monotonic_time () < deadline)
+    g_usleep (1000);
+  g_assert_cmpuint (rt_compositor_get_stats (rt).last_sequence, ==, 1);
+
+  /* Arm Late Latching for dragged window 0x1234. */
+  rt_compositor_set_late_latch (rt, 0x1234, 0.0f, 0.0f);
+
+  /* Promote surface 0x5678 into commit bypass (3 stable commits). */
+  int efd = eventfd (0, EFD_NONBLOCK | EFD_CLOEXEC);
+  g_assert_cmpint (efd, >=, 0);
+  for (int c = 0; c < 3; c++)
+    {
+      int dup_fd = dup (efd);
+      g_assert_cmpint (dup_fd, >=, 0);
+      bool promoted =
+        rt_compositor_arm_bypass (rt, 0x5678, 1280, 720, 0, 0, 1280, 720,
+                                  dup_fd, 0, -1, NULL);
+      if (c == 2)
+        g_assert_true (promoted);
+    }
+
+  /* Simulate a 50ms main-thread GJS GC stall while input + GPU fire asynchronously. */
+  M5HelperCtx helper = { .rt = rt, .bypass_signal_fd = efd };
+  GThread *t = g_thread_new ("m5-helper", m5_input_and_gpu_helper, &helper);
+  g_usleep (50000);
+  g_thread_join (t);
+
+  /* Allow RT worker a few ms to process the final wake. */
+  g_usleep (10000);
+  RtCompositorStats stats = rt_compositor_get_stats (rt);
+  g_assert_cmpuint (stats.late_latch_frames, >=, 1);
+  g_assert_cmpuint (stats.bypass_delivered, >=, 1);
+
+  rt_compositor_disarm_bypass (rt, 0x5678);
+  rt_compositor_set_late_latch (rt, 0, 0.0f, 0.0f);
+  close (efd);
+  rt_compositor_free (rt);
+}
+
 COGL_TEST_SUITE (
   g_test_add_func ("/vk/device-recovery", test_device_recovery);
   g_test_add_func ("/vk/snapshot-handoff", test_snapshot_handoff);
+  g_test_add_func ("/vk/m5-stall-immunity", test_m5_stall_immunity);
 )

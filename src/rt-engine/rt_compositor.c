@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -13,6 +14,9 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Fixed-point 16.16 scale for lock-free atomic float delta accumulation. */
+#define LATCH_FP16_SCALE 65536.0f
+
 /* Only the producer touches layer references. A snapshot moves intact from
  * producer to mailbox to consumer and back. Three slots cover a writer, a
  * pending publication, and an active reader without unbounded retirement. */
@@ -20,10 +24,16 @@ struct RtCompositor
 {
   TileVkContext context;
   TileExecState executor;
+  CommitBypassTable bypass;
+  RtKmsPlaneTarget overlay_target;
+  atomic_bool has_overlay_target;
+
   pthread_t thread;
   sem_t started;
   int wake[2];
   ImmutableSceneSnapshot slots[3];
+  ImmutableSceneSnapshot active_copy; /* RT-thread-only retained geometry copy */
+  bool have_active_copy;
   _Atomic (ImmutableSceneSnapshot *) pending;
   TileRecycleRing recycled;
   atomic_bool stop;
@@ -35,12 +45,15 @@ struct RtCompositor
   atomic_uint_fast64_t layers_processed;
   atomic_uint_fast64_t mode_switches;
   atomic_uint_fast64_t ewma_comp_us;
+  atomic_uint_fast64_t late_latch_frames;
+  atomic_uint_fast64_t direct_flips;
   atomic_int exec_mode;
 
   /* Lock-free Late Latching input delta for active dragged surface. */
   atomic_uint_fast64_t latch_surface_id;
-  atomic_uint_fast32_t latch_dx_bits;
-  atomic_uint_fast32_t latch_dy_bits;
+  _Atomic int64_t latch_dx_fp16;
+  _Atomic int64_t latch_dy_fp16;
+  atomic_bool latch_dirty;
 
   /* Lock-free GPU timing mailbox for hysteresis (ROP <-> Async Compute). */
   atomic_uint_fast64_t timing_gfx_wait_us;
@@ -51,22 +64,6 @@ struct RtCompositor
   uint64_t tid;
   atomic_bool measure_heartbeat;
 };
-
-static uint32_t
-float_to_bits (float v)
-{
-  uint32_t bits;
-  memcpy (&bits, &v, sizeof (bits));
-  return bits;
-}
-
-static float
-bits_to_float (uint32_t bits)
-{
-  float v;
-  memcpy (&v, &bits, sizeof (v));
-  return v;
-}
 
 static uint64_t
 monotonic_us (void)
@@ -140,11 +137,44 @@ wake_worker (RtCompositor *rt)
   /* EAGAIN means an unread notification already exists. */
 }
 
+static void
+process_snapshot_binning (RtCompositor *rt, ImmutableSceneSnapshot *snap, bool is_late_latch)
+{
+  uint64_t t0 = monotonic_us ();
+  uint64_t sid = atomic_load (&rt->latch_surface_id);
+  if (sid != 0)
+    {
+      float dx = (float) atomic_load (&rt->latch_dx_fp16) / LATCH_FP16_SCALE;
+      float dy = (float) atomic_load (&rt->latch_dy_fp16) / LATCH_FP16_SCALE;
+      if (dx != 0.0f || dy != 0.0f)
+        tile_exec_apply_late_latch (snap, sid, dx, dy);
+    }
+  if (snap->layer_count > 0 && snap->damage_rect_count > 0)
+    {
+      TileDrawList list;
+      if (tile_exec_bin_snapshot (&rt->executor, snap, &list))
+        {
+          atomic_store (&rt->binned_tiles, rt->executor.total_binned_tiles);
+          atomic_store (&rt->layers_processed, rt->executor.total_layers_processed);
+          tile_draw_list_clear (&list);
+        }
+    }
+  uint64_t dt_us = monotonic_us () - t0;
+  if (!atomic_load (&rt->timing_dirty))
+    {
+      tile_exec_update_timing (&rt->executor, dt_us, 0, false);
+      atomic_store (&rt->ewma_comp_us, (uint64_t) rt->executor.ewma_comp_us);
+    }
+  if (is_late_latch)
+    atomic_fetch_add (&rt->late_latch_frames, 1);
+}
+
 static void *
 run (void *data)
 {
   RtCompositor *rt = data;
-  struct pollfd fd = { .fd = rt->wake[0], .events = POLLIN };
+  struct pollfd fds[1 + BYPASS_MAX_SURFACES];
+  int slot_map[BYPASS_MAX_SURFACES];
   struct sched_param param = { .sched_priority = sched_get_priority_min (SCHED_FIFO) };
   VkResult result = tile_vk_context_submit_probe (&rt->context);
 
@@ -164,7 +194,13 @@ run (void *data)
     return NULL;
   while (!atomic_load (&rt->stop))
     {
-      int ready = poll (&fd, 1, rt->measure_heartbeat ? 5 : -1);
+      fds[0].fd = rt->wake[0];
+      fds[0].events = POLLIN;
+      fds[0].revents = 0;
+      int n_bypass = commit_bypass_fill_pollfds (&rt->bypass, &fds[1], slot_map,
+                                                 BYPASS_MAX_SURFACES);
+      int nfds = 1 + n_bypass;
+      int ready = poll (fds, (nfds_t) nfds, rt->measure_heartbeat ? 5 : -1);
       ImmutableSceneSnapshot *snapshot;
 
       if (ready < 0)
@@ -174,10 +210,10 @@ run (void *data)
           atomic_store (&rt->result, VK_ERROR_INITIALIZATION_FAILED);
           break;
         }
-      if (fd.revents & POLLIN)
+      if (fds[0].revents & POLLIN)
         {
           char bytes[64];
-          ssize_t n = read (fd.fd, bytes, sizeof bytes);
+          ssize_t n = read (fds[0].fd, bytes, sizeof bytes);
           if (n < 0 && errno != EINTR && errno != EAGAIN)
             {
               atomic_store (&rt->result, VK_ERROR_INITIALIZATION_FAILED);
@@ -194,37 +230,62 @@ run (void *data)
           atomic_store (&rt->mode_switches, rt->executor.mode_switches);
           atomic_store (&rt->ewma_comp_us, (uint64_t) rt->executor.ewma_comp_us);
         }
+
+      /* 1. Consume any newly published main-thread snapshot. */
       snapshot = atomic_exchange (&rt->pending, NULL);
       if (snapshot)
         {
-          uint64_t t0 = monotonic_us ();
-          uint64_t sid = atomic_load (&rt->latch_surface_id);
-          if (sid != 0)
-            {
-              float dx = bits_to_float (atomic_load (&rt->latch_dx_bits));
-              float dy = bits_to_float (atomic_load (&rt->latch_dy_bits));
-              tile_exec_apply_late_latch (snapshot, sid, dx, dy);
-            }
-          if (snapshot->layer_count > 0 && snapshot->damage_rect_count > 0)
-            {
-              TileDrawList list;
-              if (tile_exec_bin_snapshot (&rt->executor, snapshot, &list))
-                {
-                  atomic_store (&rt->binned_tiles, rt->executor.total_binned_tiles);
-                  atomic_store (&rt->layers_processed, rt->executor.total_layers_processed);
-                  tile_draw_list_clear (&list);
-                }
-            }
-          uint64_t dt_us = monotonic_us () - t0;
-          if (!atomic_load (&rt->timing_dirty))
-            {
-              tile_exec_update_timing (&rt->executor, dt_us, 0, false);
-              atomic_store (&rt->ewma_comp_us, (uint64_t) rt->executor.ewma_comp_us);
-            }
+          /* Retain geometry-only copy (buf_ref NULLed) so RT thread can keep
+           * driving Late Latching & bypass frames while main thread is stalled. */
+          rt->active_copy = *snapshot;
+          for (uint32_t i = 0; i < rt->active_copy.layer_count; i++)
+            rt->active_copy.layers[i].buf_ref = NULL;
+          rt->have_active_copy = true;
+
+          process_snapshot_binning (rt, snapshot, false);
           atomic_store (&rt->last_sequence, snapshot->sequence_id);
           atomic_fetch_add (&rt->consumed, 1);
           retire_snapshot (&rt->recycled, snapshot);
         }
+
+      /* 2. Consume any explicit-sync bypass surfaces that just became ready
+       * on the GPU (completely bypassing GMainContext / GJS GC). */
+      for (int i = 0; i < n_bypass; i++)
+        {
+          if (!(fds[1 + i].revents & POLLIN))
+            continue;
+          uint32_t fb_id = 0, src_w = 0, src_h = 0, dst_w = 0, dst_h = 0;
+          int32_t dst_x = 0, dst_y = 0;
+          int sync_fd = -1;
+          ImmutableSceneSnapshot *target_snap = rt->have_active_copy ? &rt->active_copy : NULL;
+          if (commit_bypass_consume_ready (&rt->bypass, slot_map[i], target_snap,
+                                           &rt->recycled, &fb_id, &sync_fd,
+                                           &src_w, &src_h, &dst_x, &dst_y, &dst_w, &dst_h))
+            {
+              if (fb_id != 0 && atomic_load_explicit (&rt->has_overlay_target, memory_order_acquire))
+                {
+                  if (rt_present_direct_flip (&rt->overlay_target, fb_id, sync_fd,
+                                              src_w, src_h, dst_x, dst_y, dst_w, dst_h))
+                    atomic_fetch_add (&rt->direct_flips, 1);
+                  sync_fd = -1;
+                }
+              else if (sync_fd >= 0)
+                {
+                  close (sync_fd);
+                }
+              if (target_snap)
+                process_snapshot_binning (rt, target_snap, false);
+            }
+        }
+
+      /* 3. Handle independent input-thread Late Latching deltas during drags
+       * even when no new main-thread snapshot arrived (e.g. GJS GC stall). */
+      if (atomic_exchange (&rt->latch_dirty, false) && rt->have_active_copy)
+        {
+          ImmutableSceneSnapshot latched = rt->active_copy;
+          process_snapshot_binning (rt, &latched, true);
+        }
+
       atomic_fetch_add (&rt->heartbeats, 1);
     }
   return NULL;
@@ -242,6 +303,8 @@ rt_compositor_new (const TileVkDevice *vk, bool has_dedicated_async_compute,
     return VK_ERROR_OUT_OF_HOST_MEMORY;
   rt->measure_heartbeat = measure_heartbeat;
   tile_exec_init (&rt->executor, has_dedicated_async_compute);
+  commit_bypass_init (&rt->bypass);
+  atomic_init (&rt->has_overlay_target, false);
   for (size_t i = 0; i < 3; i++)
     atomic_init (&rt->slots[i].ref_count, 0);
   result = tile_vk_context_init (&rt->context, vk);
@@ -271,6 +334,7 @@ fail_pipe:
   close (rt->wake[0]);
   close (rt->wake[1]);
 fail_context:
+  commit_bypass_clear (&rt->bypass);
   tile_vk_context_clear (&rt->context);
   free (rt);
   return result;
@@ -308,9 +372,79 @@ void
 rt_compositor_set_late_latch (RtCompositor *rt, uint64_t surface_id,
                               float dx, float dy)
 {
-  atomic_store (&rt->latch_dx_bits, float_to_bits (dx));
-  atomic_store (&rt->latch_dy_bits, float_to_bits (dy));
+  atomic_store (&rt->latch_dx_fp16, (int64_t) llroundf (dx * LATCH_FP16_SCALE));
+  atomic_store (&rt->latch_dy_fp16, (int64_t) llroundf (dy * LATCH_FP16_SCALE));
   atomic_store (&rt->latch_surface_id, surface_id);
+  if (surface_id != 0)
+    {
+      atomic_store (&rt->latch_dirty, true);
+      wake_worker (rt);
+    }
+}
+
+void
+rt_compositor_add_late_latch_delta (RtCompositor *rt, float dx, float dy)
+{
+  if (!rt || atomic_load (&rt->latch_surface_id) == 0)
+    return;
+  if (dx == 0.0f && dy == 0.0f)
+    return;
+  atomic_fetch_add (&rt->latch_dx_fp16, (int64_t) llroundf (dx * LATCH_FP16_SCALE));
+  atomic_fetch_add (&rt->latch_dy_fp16, (int64_t) llroundf (dy * LATCH_FP16_SCALE));
+  atomic_store (&rt->latch_dirty, true);
+  wake_worker (rt);
+}
+
+bool
+rt_compositor_set_kms_overlay_target (RtCompositor *rt,
+                                      int           drm_fd,
+                                      uint32_t      crtc_id,
+                                      uint32_t      overlay_plane_id)
+{
+  if (!rt)
+    return false;
+  atomic_store (&rt->has_overlay_target, false);
+  bool ok = rt_present_init_plane_target (&rt->overlay_target, drm_fd,
+                                          crtc_id, overlay_plane_id);
+  atomic_store_explicit (&rt->has_overlay_target, ok, memory_order_release);
+  return ok;
+}
+
+bool
+rt_compositor_arm_bypass (RtCompositor  *rt,
+                          uint64_t       surface_id,
+                          uint32_t       width,
+                          uint32_t       height,
+                          int32_t        dst_x,
+                          int32_t        dst_y,
+                          uint32_t       dst_w,
+                          uint32_t       dst_h,
+                          int            acquire_eventfd,
+                          uint32_t       fb_id,
+                          int            sync_fd,
+                          TileBufferRef *buf_ref)
+{
+  if (!rt)
+    {
+      if (acquire_eventfd >= 0) close (acquire_eventfd);
+      if (sync_fd >= 0) close (sync_fd);
+      return false;
+    }
+  bool armed = commit_bypass_arm (&rt->bypass, surface_id, width, height,
+                                  dst_x, dst_y, dst_w, dst_h,
+                                  acquire_eventfd, fb_id, sync_fd, buf_ref);
+  if (armed)
+    wake_worker (rt);
+  return armed;
+}
+
+void
+rt_compositor_disarm_bypass (RtCompositor *rt, uint64_t surface_id)
+{
+  if (!rt)
+    return;
+  commit_bypass_disarm (&rt->bypass, surface_id);
+  wake_worker (rt);
 }
 
 void
@@ -354,6 +488,9 @@ rt_compositor_get_stats (RtCompositor *rt)
     .layers_processed = atomic_load (&rt->layers_processed),
     .mode_switches = atomic_load (&rt->mode_switches),
     .ewma_comp_us = atomic_load (&rt->ewma_comp_us),
+    .late_latch_frames = atomic_load (&rt->late_latch_frames),
+    .bypass_delivered = atomic_load (&rt->bypass.total_delivered),
+    .direct_flips = atomic_load (&rt->direct_flips),
     .exec_mode = (TileExecMode) atomic_load (&rt->exec_mode),
     .realtime = policy >= 0 && ((policy & ~SCHED_RESET_ON_FORK) == SCHED_FIFO ||
                                 (policy & ~SCHED_RESET_ON_FORK) == SCHED_RR),
@@ -367,6 +504,7 @@ rt_compositor_free (RtCompositor *rt)
   atomic_store (&rt->stop, true);
   wake_worker (rt);
   pthread_join (rt->thread, NULL);
+  commit_bypass_clear (&rt->bypass);
   drain_recycled (&rt->recycled);
   for (size_t i = 0; i < 3; i++)
     release_layers (&rt->slots[i]);
