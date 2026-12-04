@@ -58,6 +58,7 @@ bool rt_compositor_add_kms_overlay_plane (RtCompositor *rt,
                                           int           drm_fd,
                                           uint32_t      crtc_id,
                                           uint32_t      overlay_plane_id);
+bool rt_compositor_has_kms_overlay (RtCompositor *rt);
 
 /* Optional RT-owned Vulkan dynamic-rendering target for autonomous RT submits. */
 void rt_compositor_set_vk_target (RtCompositor            *rt,

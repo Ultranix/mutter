@@ -151,8 +151,19 @@ meta_tile_vk_arm_syncobj_bypass_buffer (uint64_t           surface_id,
   uint32_t fb_id = 0;
   TileBufferRef *buf_ref = NULL;
 
+  atomic_fetch_add_explicit (&g_rt_readers, 1, memory_order_acquire);
+  RtCompositor *rt = atomic_load_explicit (&g_active_rt, memory_order_acquire);
+  if (!rt)
+    {
+      if (acquire_eventfd >= 0) close (acquire_eventfd);
+      if (sync_fd >= 0) close (sync_fd);
+      atomic_fetch_sub_explicit (&g_rt_readers, 1, memory_order_release);
+      return;
+    }
+
 #if defined(HAVE_WAYLAND) && defined(HAVE_NATIVE_BACKEND)
-  if (buffer && buffer->type == META_WAYLAND_BUFFER_TYPE_DMA_BUF && g_primary_view)
+  if (rt_compositor_has_kms_overlay (rt) &&
+      buffer && buffer->type == META_WAYLAND_BUFFER_TYPE_DMA_BUF && g_primary_view)
     {
       CoglFramebuffer *fb = clutter_stage_view_get_onscreen (g_primary_view);
       if (fb && COGL_IS_ONSCREEN (fb))
@@ -195,25 +206,9 @@ meta_tile_vk_arm_syncobj_bypass_buffer (uint64_t           surface_id,
     }
 #endif
 
-  atomic_fetch_add_explicit (&g_rt_readers, 1, memory_order_acquire);
-  RtCompositor *rt = atomic_load_explicit (&g_active_rt, memory_order_acquire);
-  if (rt)
-    {
-      rt_compositor_arm_bypass (rt, surface_id, width, height,
-                                dst_x, dst_y, dst_w, dst_h,
-                                acquire_eventfd, fb_id, sync_fd, buf_ref);
-    }
-  else
-    {
-      if (acquire_eventfd >= 0) close (acquire_eventfd);
-      if (sync_fd >= 0) close (sync_fd);
-      if (buf_ref)
-        {
-          if (buf_ref->main_thread_destroy_cb)
-            buf_ref->main_thread_destroy_cb (buf_ref->owner_userdata);
-          free (buf_ref);
-        }
-    }
+  rt_compositor_arm_bypass (rt, surface_id, width, height,
+                            dst_x, dst_y, dst_w, dst_h,
+                            acquire_eventfd, fb_id, sync_fd, buf_ref);
   atomic_fetch_sub_explicit (&g_rt_readers, 1, memory_order_release);
 }
 

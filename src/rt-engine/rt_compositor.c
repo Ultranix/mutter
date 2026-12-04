@@ -598,6 +598,12 @@ rt_compositor_add_kms_overlay_plane (RtCompositor *rt,
   return ok;
 }
 
+bool
+rt_compositor_has_kms_overlay (RtCompositor *rt)
+{
+  return rt && atomic_load_explicit (&rt->has_overlay_target, memory_order_acquire);
+}
+
 void
 rt_compositor_set_vk_target (RtCompositor            *rt,
                              const RtVkPresentTarget *target)

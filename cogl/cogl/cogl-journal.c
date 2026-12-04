@@ -1360,6 +1360,21 @@ _cogl_journal_all_entries_within_bounds (CoglJournal *journal,
  * to pipelines, all glEnable flags and current matrix state
  * is undefined.
  */
+#ifdef HAVE_VULKAN
+static size_t
+journal_vbo_byte_offset_for_entry (const CoglJournalEntry *entries,
+                                   unsigned int            index)
+{
+  size_t byte_offset = 0;
+
+  for (unsigned int k = 0; k < index; k++)
+    byte_offset +=
+      GET_JOURNAL_VB_STRIDE_FOR_N_LAYERS (entries[k].n_layers) * 4 * 4;
+
+  return byte_offset;
+}
+#endif
+
 void
 _cogl_journal_flush (CoglJournal *journal)
 {
@@ -1484,7 +1499,8 @@ _cogl_journal_flush (CoglJournal *journal)
       ordinary_count < journal->entries->len &&
       cogl_vk_try_draw_tile_journal_range (journal, 0, ordinary_count - 1, NULL))
     {
-      state.array_offset = entries[ordinary_count - 1].array_offset;
+      state.array_offset =
+        journal_vbo_byte_offset_for_entry (entries, ordinary_count - 1);
       batch_and_call (entries + (ordinary_count - 1), 1,
                       compare_entry_viewports,
                       _cogl_journal_flush_viewport_and_entries,
@@ -1500,7 +1516,8 @@ _cogl_journal_flush (CoglJournal *journal)
   if (ordinary_count < journal->entries->len &&
       !cogl_vk_try_draw_tile_journal (journal, ordinary_count, NULL))
     {
-      state.array_offset = entries[ordinary_count].array_offset;
+      state.array_offset =
+        journal_vbo_byte_offset_for_entry (entries, ordinary_count);
       batch_and_call (entries + ordinary_count, journal->entries->len - ordinary_count,
                       compare_entry_viewports, _cogl_journal_flush_viewport_and_entries, &state);
     }
