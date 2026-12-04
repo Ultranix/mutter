@@ -5,10 +5,15 @@
 #include "backends/native/meta-thread-private.h"
 #ifdef HAVE_NATIVE_BACKEND
 #include "backends/native/meta-crtc-kms.h"
+#include "backends/native/meta-drm-buffer.h"
 #include "backends/native/meta-kms-device-private.h"
 #include "backends/native/meta-kms-impl-device.h"
 #include "backends/native/meta-kms-plane.h"
 #include "backends/native/meta-kms-private.h"
+#endif
+#ifdef HAVE_WAYLAND
+#include "wayland/meta-wayland-buffer.h"
+#include "wayland/meta-wayland-dma-buf.h"
 #endif
 #include "clutter/clutter-mutter.h"
 #include "cogl/driver/vk/cogl-vk-interop-private.h"
@@ -17,11 +22,16 @@
 
 #include <fcntl.h>
 #include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 /* Lock-free active RT handle for input-thread Late Latching and syncobj bypass. */
 static _Atomic (RtCompositor *) g_active_rt = NULL;
 static _Atomic uint32_t g_rt_readers = 0;
+
+/* Main-thread-only weak pointer to primary stage view for scanout fb_id lookup. */
+static ClutterStageView *g_primary_view = NULL;
 
 static void
 detach_global_rt (RtCompositor *rt)
@@ -65,6 +75,32 @@ meta_tile_vk_input_add_delta (float dx, float dy)
 }
 
 void
+meta_tile_vk_start_anim (uint64_t    surface_id,
+                         const float start_rect[4],
+                         const float end_rect[4],
+                         float       start_opacity,
+                         float       end_opacity,
+                         uint64_t    duration_us)
+{
+  atomic_fetch_add_explicit (&g_rt_readers, 1, memory_order_acquire);
+  RtCompositor *rt = atomic_load_explicit (&g_active_rt, memory_order_acquire);
+  if (rt)
+    rt_compositor_start_anim (rt, surface_id, start_rect, end_rect,
+                              start_opacity, end_opacity, duration_us);
+  atomic_fetch_sub_explicit (&g_rt_readers, 1, memory_order_release);
+}
+
+void
+meta_tile_vk_cancel_anim (uint64_t surface_id)
+{
+  atomic_fetch_add_explicit (&g_rt_readers, 1, memory_order_acquire);
+  RtCompositor *rt = atomic_load_explicit (&g_active_rt, memory_order_acquire);
+  if (rt)
+    rt_compositor_cancel_anim (rt, surface_id);
+  atomic_fetch_sub_explicit (&g_rt_readers, 1, memory_order_release);
+}
+
+void
 meta_tile_vk_arm_syncobj_bypass (uint64_t surface_id,
                                  uint32_t width,
                                  uint32_t height,
@@ -92,6 +128,95 @@ meta_tile_vk_arm_syncobj_bypass (uint64_t surface_id,
   atomic_fetch_sub_explicit (&g_rt_readers, 1, memory_order_release);
 }
 
+#if defined(HAVE_WAYLAND) && defined(HAVE_NATIVE_BACKEND)
+static void
+unref_scanout_on_main (void *userdata)
+{
+  g_object_unref (userdata);
+}
+#endif
+
+void
+meta_tile_vk_arm_syncobj_bypass_buffer (uint64_t           surface_id,
+                                        MetaWaylandBuffer *buffer,
+                                        uint32_t           width,
+                                        uint32_t           height,
+                                        int32_t            dst_x,
+                                        int32_t            dst_y,
+                                        uint32_t           dst_w,
+                                        uint32_t           dst_h,
+                                        int                acquire_eventfd,
+                                        int                sync_fd)
+{
+  uint32_t fb_id = 0;
+  TileBufferRef *buf_ref = NULL;
+
+#if defined(HAVE_WAYLAND) && defined(HAVE_NATIVE_BACKEND)
+  if (buffer && buffer->type == META_WAYLAND_BUFFER_TYPE_DMA_BUF && g_primary_view)
+    {
+      CoglFramebuffer *fb = clutter_stage_view_get_onscreen (g_primary_view);
+      if (fb && COGL_IS_ONSCREEN (fb))
+        {
+          graphene_rect_t src_rect = GRAPHENE_RECT_INIT (0.0f, 0.0f,
+                                                         (float) width,
+                                                         (float) height);
+          MtkRectangle dst_rect = { dst_x, dst_y, (int) dst_w, (int) dst_h };
+          CoglScanout *scanout =
+            meta_wayland_dma_buf_try_acquire_scanout (buffer,
+                                                      COGL_ONSCREEN (fb),
+                                                      g_primary_view,
+                                                      &src_rect,
+                                                      &dst_rect);
+          if (scanout)
+            {
+              if (META_IS_DRM_BUFFER (scanout) &&
+                  meta_drm_buffer_ensure_fb_id (META_DRM_BUFFER (scanout), NULL))
+                {
+                  fb_id = meta_drm_buffer_get_fb_id (META_DRM_BUFFER (scanout));
+                  if (fb_id != 0)
+                    {
+                      buf_ref = calloc (1, sizeof (*buf_ref));
+                      if (buf_ref)
+                        {
+                          atomic_init (&buf_ref->ref_count, 1);
+                          buf_ref->owner_userdata = scanout;
+                          buf_ref->main_thread_destroy_cb = unref_scanout_on_main;
+                          scanout = NULL;
+                        }
+                      else
+                        {
+                          fb_id = 0;
+                        }
+                    }
+                }
+              g_clear_object (&scanout);
+            }
+        }
+    }
+#endif
+
+  atomic_fetch_add_explicit (&g_rt_readers, 1, memory_order_acquire);
+  RtCompositor *rt = atomic_load_explicit (&g_active_rt, memory_order_acquire);
+  if (rt)
+    {
+      rt_compositor_arm_bypass (rt, surface_id, width, height,
+                                dst_x, dst_y, dst_w, dst_h,
+                                acquire_eventfd, fb_id, sync_fd, buf_ref);
+    }
+  else
+    {
+      if (acquire_eventfd >= 0) close (acquire_eventfd);
+      if (sync_fd >= 0) close (sync_fd);
+      if (buf_ref)
+        {
+          if (buf_ref->main_thread_destroy_cb)
+            buf_ref->main_thread_destroy_cb (buf_ref->owner_userdata);
+          free (buf_ref);
+        }
+    }
+  atomic_fetch_sub_explicit (&g_rt_readers, 1, memory_order_release);
+}
+
 void
 meta_tile_vk_disarm_syncobj_bypass (uint64_t surface_id)
 {
@@ -113,7 +238,35 @@ typedef struct
   gint64 stall_after_us;
   gboolean disabled;
   gboolean measured;
+
+  /* Retained flat scene layer table to avoid full ClutterActor tree walks
+   * on steady-state frames (invalidated on stage relayout / topology change). */
+  TileLayerCpuNode retained_layers[TILE_MAX_LAYERS];
+  uint32_t retained_layer_count;
+  uint32_t retained_width;
+  uint32_t retained_height;
+  float retained_scale;
+  MtkRectangle retained_layout;
+  gboolean retained_valid;
+  uint64_t retained_hits;
+  uint64_t full_rebuilds;
 } TileView;
+
+static void
+on_stage_scene_dirty (ClutterActor *stage, gpointer user_data)
+{
+  TileView *state = g_object_get_data (G_OBJECT (user_data), "mutter-tile-vk");
+  if (state)
+    state->retained_valid = FALSE;
+}
+
+static void
+on_stage_actor_changed (ClutterActor *stage, ClutterActor *child, gpointer user_data)
+{
+  TileView *state = g_object_get_data (G_OBJECT (user_data), "mutter-tile-vk");
+  if (state)
+    state->retained_valid = FALSE;
+}
 
 static void
 close_tile_view_kms_fd (TileView *state)
@@ -163,23 +316,6 @@ maybe_configure_kms_overlay_target (TileView *state, ClutterStageView *view)
   if (!kms)
     return;
 
-  MetaKmsPlane *overlay = meta_crtc_kms_get_assigned_overlay_plane (crtc_kms);
-  if (!overlay)
-    {
-      for (GList *l = meta_kms_device_get_planes (kms_device); l; l = l->next)
-        {
-          MetaKmsPlane *plane = l->data;
-          if (meta_kms_plane_get_plane_type (plane) == META_KMS_PLANE_TYPE_OVERLAY &&
-              meta_kms_plane_is_usable_with (plane, kms_crtc))
-            {
-              overlay = plane;
-              break;
-            }
-        }
-    }
-  if (!overlay)
-    return;
-
   int dup_fd = GPOINTER_TO_INT (meta_kms_run_impl_task_sync (kms,
                                                              dup_kms_fd_in_impl,
                                                              kms_device,
@@ -188,14 +324,31 @@ maybe_configure_kms_overlay_target (TileView *state, ClutterStageView *view)
     return;
 
   state->kms_fd = dup_fd;
-  if (rt_compositor_set_kms_overlay_target (state->rt,
-                                            state->kms_fd,
-                                            meta_kms_crtc_get_id (kms_crtc),
-                                            meta_kms_plane_get_id (overlay)))
+  uint32_t crtc_id = meta_kms_crtc_get_id (kms_crtc);
+  uint32_t armed_count = 0;
+
+  MetaKmsPlane *assigned = meta_crtc_kms_get_assigned_overlay_plane (crtc_kms);
+  if (assigned &&
+      rt_compositor_add_kms_overlay_plane (state->rt, state->kms_fd, crtc_id,
+                                           meta_kms_plane_get_id (assigned)))
+    armed_count++;
+
+  for (GList *l = meta_kms_device_get_planes (kms_device); l; l = l->next)
     {
-      g_message ("Tile-VK RT KMS direct-flip overlay armed (crtc=%u plane=%u)",
-                 meta_kms_crtc_get_id (kms_crtc),
-                 meta_kms_plane_get_id (overlay));
+      MetaKmsPlane *plane = l->data;
+      if (meta_kms_plane_get_plane_type (plane) == META_KMS_PLANE_TYPE_OVERLAY &&
+          meta_kms_plane_is_usable_with (plane, kms_crtc))
+        {
+          if (rt_compositor_add_kms_overlay_plane (state->rt, state->kms_fd, crtc_id,
+                                                   meta_kms_plane_get_id (plane)))
+            armed_count++;
+        }
+    }
+
+  if (armed_count > 0)
+    {
+      g_message ("Tile-VK RT KMS direct-flip overlay pool armed (crtc=%u planes=%u)",
+                 crtc_id, armed_count);
     }
 }
 #endif
@@ -278,6 +431,7 @@ on_device_resetting (CoglDriver *driver, ClutterStageView *view)
   close_tile_view_kms_fd (state);
   clutter_stage_view_set_tile_rendering (view, FALSE);
   state->device = VK_NULL_HANDLE;
+  state->retained_valid = FALSE;
 }
 
 static void
@@ -310,20 +464,22 @@ collect_stage_layers (ClutterActor           *actor,
                       uint64_t                owner_id,
                       const MtkRectangle     *view_layout,
                       float                   scale,
-                      ImmutableSceneSnapshot *snapshot)
+                      uint32_t                viewport_width,
+                      uint32_t                viewport_height,
+                      TileLayerCpuNode       *out_layers,
+                      uint32_t               *out_count)
 {
   ClutterActorIter iter;
   ClutterActor *child;
 
-  if (!clutter_actor_is_mapped (actor) ||
-      snapshot->layer_count >= TILE_MAX_LAYERS)
+  if (!clutter_actor_is_mapped (actor) || *out_count >= TILE_MAX_LAYERS)
     return;
 
   /* Walk front-to-back (last child first) so Tile-VK binner can early-out. */
   clutter_actor_iter_init (&iter, actor);
   while (clutter_actor_iter_prev (&iter, &child))
     {
-      if (snapshot->layer_count >= TILE_MAX_LAYERS)
+      if (*out_count >= TILE_MAX_LAYERS)
         break;
       if (!clutter_actor_is_mapped (child))
         continue;
@@ -334,7 +490,9 @@ collect_stage_layers (ClutterActor           *actor,
 
       if (clutter_actor_get_n_children (child) > 0)
         {
-          collect_stage_layers (child, child_owner_id, view_layout, scale, snapshot);
+          collect_stage_layers (child, child_owner_id, view_layout, scale,
+                                viewport_width, viewport_height,
+                                out_layers, out_count);
           continue;
         }
 
@@ -347,11 +505,11 @@ collect_stage_layers (ClutterActor           *actor,
       float x2 = (box.x2 - view_layout->x) * scale;
       float y2 = (box.y2 - view_layout->y) * scale;
       if (x2 <= 0.0f || y2 <= 0.0f ||
-          x1 >= (float) snapshot->viewport_width ||
-          y1 >= (float) snapshot->viewport_height)
+          x1 >= (float) viewport_width ||
+          y1 >= (float) viewport_height)
         continue;
 
-      TileLayerCpuNode *node = &snapshot->layers[snapshot->layer_count++];
+      TileLayerCpuNode *node = &out_layers[(*out_count)++];
       memset (node, 0, sizeof (*node));
       node->surface_id = child_owner_id ? child_owner_id : (uint64_t) (uintptr_t) child;
       node->gpu.dst_rect[0] = x1;
@@ -383,6 +541,12 @@ meta_tile_vk_publish_view (ClutterActor *stage, ClutterStageView *view, int64_t 
 
   clutter_stage_view_get_layout (view, &view_layout);
 
+  if (!g_primary_view)
+    {
+      g_primary_view = view;
+      g_object_add_weak_pointer (G_OBJECT (view), (gpointer *) &g_primary_view);
+    }
+
   if (!state)
     {
       CoglDriver *driver = cogl_context_get_driver (owner);
@@ -399,6 +563,12 @@ meta_tile_vk_publish_view (ClutterActor *stage, ClutterStageView *view, int64_t 
                                G_CALLBACK (on_device_resetting), view, 0);
       g_signal_connect_object (driver, "vk-device-restored",
                                G_CALLBACK (on_device_restored), view, 0);
+      g_signal_connect_object (stage, "queue-relayout",
+                               G_CALLBACK (on_stage_scene_dirty), view, 0);
+      g_signal_connect_object (stage, "actor-added",
+                               G_CALLBACK (on_stage_actor_changed), view, 0);
+      g_signal_connect_object (stage, "actor-removed",
+                               G_CALLBACK (on_stage_actor_changed), view, 0);
       state->owner = g_object_ref (owner);
       g_object_set_data_full (G_OBJECT (view), "mutter-tile-vk", state, tile_view_free);
     }
@@ -443,6 +613,32 @@ meta_tile_vk_publish_view (ClutterActor *stage, ClutterStageView *view, int64_t 
       return;
     }
 
+  /* Reuse retained flat layer table on steady-state frames; rebuild only when
+   * stage topology/layout or viewport geometry changed. */
+  if (!state->retained_valid ||
+      state->retained_width != width ||
+      state->retained_height != height ||
+      state->retained_scale != view_scale ||
+      state->retained_layout.x != view_layout.x ||
+      state->retained_layout.y != view_layout.y ||
+      state->retained_layout.width != view_layout.width ||
+      state->retained_layout.height != view_layout.height)
+    {
+      state->retained_layer_count = 0;
+      collect_stage_layers (stage, 0, &view_layout, view_scale, width, height,
+                            state->retained_layers, &state->retained_layer_count);
+      state->retained_width = width;
+      state->retained_height = height;
+      state->retained_scale = view_scale;
+      state->retained_layout = view_layout;
+      state->retained_valid = TRUE;
+      state->full_rebuilds++;
+    }
+  else
+    {
+      state->retained_hits++;
+    }
+
   /* Only publish value data. The current buffer can rotate immediately
    * after this call; no borrowed target view escapes to the worker. */
   snapshot = rt_compositor_begin (state->rt);
@@ -451,8 +647,11 @@ meta_tile_vk_publish_view (ClutterActor *stage, ClutterStageView *view, int64_t 
   snapshot->sequence_id = sequence;
   snapshot->viewport_width = width;
   snapshot->viewport_height = height;
-  snapshot->layer_count = 0;
-  collect_stage_layers (stage, 0, &view_layout, view_scale, snapshot);
+  snapshot->layer_count = state->retained_layer_count;
+  if (snapshot->layer_count > 0)
+    memcpy (snapshot->layers, state->retained_layers,
+            snapshot->layer_count * sizeof (TileLayerCpuNode));
+
   int n_rects = mtk_region_num_rectangles (output_damage);
   gboolean use_extents = n_rects > G_N_ELEMENTS (snapshot->damage_rects);
 
@@ -483,9 +682,12 @@ meta_tile_vk_publish_view (ClutterActor *stage, ClutterStageView *view, int64_t 
       RtCompositorStats after = rt_compositor_get_stats (state->rt);
       g_message ("Tile-VK main thread stall %u ms, worker heartbeats +%" G_GUINT64_FORMAT
                  ", consumed %" G_GUINT64_FORMAT " snapshots, sequence %" G_GUINT64_FORMAT
+                 ", retained_hits %" G_GUINT64_FORMAT "/%" G_GUINT64_FORMAT
                  ", realtime %d, VkResult %d, monotonic interval [%" G_GINT64_FORMAT ",%" G_GINT64_FORMAT "] us",
                  state->stall_ms, after.heartbeats - stats.heartbeats,
-                 after.consumed, after.last_sequence, after.realtime, after.result, start_us, end_us);
+                 after.consumed, after.last_sequence,
+                 state->retained_hits, state->full_rebuilds,
+                 after.realtime, after.result, start_us, end_us);
       rt_compositor_end_measurement (state->rt);
       state->stall_ms = 0;
       state->measured = TRUE;

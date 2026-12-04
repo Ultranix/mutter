@@ -473,14 +473,19 @@ meta_wayland_transaction_add_drm_syncobj_source (MetaWaylandTransaction *transac
                                                     NULL);
           if (bypass_efd >= 0)
             {
+              int sync_fd =
+                meta_wayland_sync_timeline_export_sync_file (acquire->timeline,
+                                                             acquire->sync_point,
+                                                             NULL);
               float abs_x = 0.0f, abs_y = 0.0f;
               meta_wayland_surface_get_absolute_coordinates (surface, 0.0f, 0.0f,
                                                              &abs_x, &abs_y);
-              meta_tile_vk_arm_syncobj_bypass ((uint64_t) (uintptr_t) surface,
-                                               (uint32_t) w, (uint32_t) h,
-                                               (int32_t) abs_x, (int32_t) abs_y,
-                                               (uint32_t) w, (uint32_t) h,
-                                               bypass_efd, 0, -1);
+              meta_tile_vk_arm_syncobj_bypass_buffer ((uint64_t) (uintptr_t) surface,
+                                                      buffer,
+                                                      (uint32_t) w, (uint32_t) h,
+                                                      (int32_t) abs_x, (int32_t) abs_y,
+                                                      (uint32_t) w, (uint32_t) h,
+                                                      bypass_efd, sync_fd);
             }
         }
     }

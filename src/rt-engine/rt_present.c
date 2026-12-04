@@ -2,10 +2,34 @@
 #include "config.h"
 #include "rt_present.h"
 
+#include <errno.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
+
+/* Global lock-free counter of active KMS-thread atomic commits.
+ * When non-zero, mutter-tile-rt yields to avoid -EBUSY contention on the CRTC. */
+static _Atomic uint32_t g_kms_commits_in_flight = 0;
+
+void
+rt_present_kms_commit_begin (void)
+{
+  atomic_fetch_add_explicit (&g_kms_commits_in_flight, 1, memory_order_acq_rel);
+}
+
+void
+rt_present_kms_commit_end (void)
+{
+  atomic_fetch_sub_explicit (&g_kms_commits_in_flight, 1, memory_order_acq_rel);
+}
+
+bool
+rt_present_is_kms_busy (void)
+{
+  return atomic_load_explicit (&g_kms_commits_in_flight, memory_order_acquire) != 0;
+}
 
 static uint32_t
 find_plane_prop_id (int drm_fd, uint32_t plane_id, const char *name)
@@ -67,18 +91,36 @@ rt_present_init_plane_target (RtKmsPlaneTarget *target,
 }
 
 bool
-rt_present_direct_flip (const RtKmsPlaneTarget *target,
-                        uint32_t                fb_id,
-                        int                     in_fence_fd,
-                        uint32_t                src_w,
-                        uint32_t                src_h,
-                        int32_t                 dst_x,
-                        int32_t                 dst_y,
-                        uint32_t                dst_w,
-                        uint32_t                dst_h)
+rt_present_pool_add_plane (RtKmsPlanePool *pool,
+                           int             drm_fd,
+                           uint32_t        crtc_id,
+                           uint32_t        plane_id)
+{
+  if (!pool || pool->count >= RT_MAX_OVERLAY_PLANES)
+    return false;
+  for (uint32_t i = 0; i < pool->count; i++)
+    if (pool->planes[i].plane_id == plane_id)
+      return true;
+  if (!rt_present_init_plane_target (&pool->planes[pool->count], drm_fd, crtc_id, plane_id))
+    return false;
+  pool->count++;
+  return true;
+}
+
+bool
+rt_present_direct_flip (RtKmsPlaneTarget *target,
+                        uint32_t          fb_id,
+                        int               in_fence_fd,
+                        uint32_t          src_w,
+                        uint32_t          src_h,
+                        int32_t           dst_x,
+                        int32_t           dst_y,
+                        uint32_t          dst_w,
+                        uint32_t          dst_h)
 {
   if (!target || !target->valid || target->drm_fd < 0 || fb_id == 0 ||
-      src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0)
+      src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 ||
+      rt_present_is_kms_busy ())
     {
       if (in_fence_fd >= 0)
         close (in_fence_fd);
@@ -111,10 +153,65 @@ rt_present_direct_flip (const RtKmsPlaneTarget *target,
 
   bool ok = false;
   if (!err)
-    ok = drmModeAtomicCommit (target->drm_fd, req, DRM_MODE_ATOMIC_NONBLOCK, NULL) == 0;
+    {
+      bool geom_changed = !target->tested_ok ||
+                          target->tested_src_w != src_w ||
+                          target->tested_src_h != src_h ||
+                          target->tested_dst_x != dst_x ||
+                          target->tested_dst_y != dst_y ||
+                          target->tested_dst_w != dst_w ||
+                          target->tested_dst_h != dst_h;
+      bool can_commit = true;
+      if (geom_changed)
+        {
+          if (drmModeAtomicCommit (target->drm_fd, req, DRM_MODE_ATOMIC_TEST_ONLY, NULL) == 0)
+            {
+              target->tested_src_w = src_w;
+              target->tested_src_h = src_h;
+              target->tested_dst_x = dst_x;
+              target->tested_dst_y = dst_y;
+              target->tested_dst_w = dst_w;
+              target->tested_dst_h = dst_h;
+              target->tested_ok = true;
+            }
+          else
+            {
+              target->tested_ok = false;
+              can_commit = false;
+            }
+        }
+      if (can_commit && !rt_present_is_kms_busy ())
+        {
+          int ret = drmModeAtomicCommit (target->drm_fd, req, DRM_MODE_ATOMIC_NONBLOCK, NULL);
+          ok = (ret == 0);
+        }
+    }
 
   drmModeAtomicFree (req);
   if (in_fence_fd >= 0)
     close (in_fence_fd);
   return ok;
+}
+
+bool
+rt_present_pool_direct_flip (RtKmsPlanePool *pool,
+                             uint32_t        slot_idx,
+                             uint32_t        fb_id,
+                             int             in_fence_fd,
+                             uint32_t        src_w,
+                             uint32_t        src_h,
+                             int32_t         dst_x,
+                             int32_t         dst_y,
+                             uint32_t        dst_w,
+                             uint32_t        dst_h)
+{
+  if (!pool || pool->count == 0)
+    {
+      if (in_fence_fd >= 0)
+        close (in_fence_fd);
+      return false;
+    }
+  return rt_present_direct_flip (&pool->planes[slot_idx % pool->count],
+                                 fb_id, in_fence_fd,
+                                 src_w, src_h, dst_x, dst_y, dst_w, dst_h);
 }

@@ -2,11 +2,21 @@
 #pragma once
 
 #include "commit_bypass.h"
+#include "rt_anim.h"
 #include "rt_present.h"
 #include "tile-vk/tile_executor.h"
 #include "tile-vk/tile_vk_context.h"
 
 typedef struct RtCompositor RtCompositor;
+
+typedef struct
+{
+  VkImage image;
+  VkImageView image_view;
+  uint32_t width;
+  uint32_t height;
+  uint32_t drm_fb_id;
+} RtVkPresentTarget;
 
 typedef struct
 {
@@ -20,6 +30,8 @@ typedef struct
   uint64_t late_latch_frames;
   uint64_t bypass_delivered;
   uint64_t direct_flips;
+  uint64_t rt_anim_frames;
+  uint64_t rt_vk_submits;
   TileExecMode exec_mode;
   bool realtime;
   VkResult result;
@@ -37,11 +49,29 @@ void rt_compositor_set_late_latch (RtCompositor *rt, uint64_t surface_id,
                                    float dx, float dy);
 void rt_compositor_add_late_latch_delta (RtCompositor *rt, float dx, float dy);
 
-/* Optional KMS direct-flip overlay plane target for zero-main-thread presents. */
+/* Optional KMS direct-flip overlay plane pool for zero-main-thread presents. */
 bool rt_compositor_set_kms_overlay_target (RtCompositor *rt,
                                            int           drm_fd,
                                            uint32_t      crtc_id,
                                            uint32_t      overlay_plane_id);
+bool rt_compositor_add_kms_overlay_plane (RtCompositor *rt,
+                                          int           drm_fd,
+                                          uint32_t      crtc_id,
+                                          uint32_t      overlay_plane_id);
+
+/* Optional RT-owned Vulkan dynamic-rendering target for autonomous RT submits. */
+void rt_compositor_set_vk_target (RtCompositor            *rt,
+                                  const RtVkPresentTarget *target);
+
+/* Autonomous RT-thread animation API (window open/close/move/workspace slide). */
+bool rt_compositor_start_anim (RtCompositor *rt,
+                               uint64_t      surface_id,
+                               const float   start_rect[4],
+                               const float   end_rect[4],
+                               float         start_opacity,
+                               float         end_opacity,
+                               uint64_t      duration_us);
+void rt_compositor_cancel_anim (RtCompositor *rt, uint64_t surface_id);
 
 /* Active Wayland surface explicit-sync commit bypass API. */
 bool rt_compositor_arm_bypass (RtCompositor  *rt,

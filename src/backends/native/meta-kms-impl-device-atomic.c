@@ -28,6 +28,9 @@
 #include "backends/native/meta-drm-buffer-private.h"
 #include "backends/native/meta-kms-private.h"
 #include "backends/native/meta-kms-update-private.h"
+#ifdef HAVE_VULKAN
+#include "rt-engine/rt_present.h"
+#endif
 
 typedef gboolean (* MetaKmsAtomicProcessFunc) (MetaKmsImplDevice  *impl_device,
                                                MetaKmsUpdate      *update,
@@ -1394,7 +1397,22 @@ meta_kms_impl_device_atomic_process_update (MetaKmsImplDevice *impl_device,
             break;
           }
     }
-  ret = hit ? 0 : drmModeAtomicCommit (fd, req, commit_flags, impl_device);
+  if (hit)
+    {
+      ret = 0;
+    }
+  else
+    {
+#ifdef HAVE_VULKAN
+      if (!test)
+        rt_present_kms_commit_begin ();
+#endif
+      ret = drmModeAtomicCommit (fd, req, commit_flags, impl_device);
+#ifdef HAVE_VULKAN
+      if (!test)
+        rt_present_kms_commit_end ();
+#endif
+    }
   if (ret < 0)
     {
       g_set_error (&error, G_IO_ERROR, g_io_error_from_errno (-ret),

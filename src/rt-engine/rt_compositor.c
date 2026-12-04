@@ -25,8 +25,16 @@ struct RtCompositor
   TileVkContext context;
   TileExecState executor;
   CommitBypassTable bypass;
-  RtKmsPlaneTarget overlay_target;
+  RtAnimTable anims;
+  RtKmsPlanePool overlay_pool;
   atomic_bool has_overlay_target;
+
+  /* Optional RT-owned Vulkan dynamic-rendering target & command resources. */
+  pthread_mutex_t vk_target_lock;
+  RtVkPresentTarget vk_target;
+  bool has_vk_target;
+  VkCommandBuffer rt_cmd;
+  VkFence rt_fence;
 
   pthread_t thread;
   sem_t started;
@@ -47,6 +55,8 @@ struct RtCompositor
   atomic_uint_fast64_t ewma_comp_us;
   atomic_uint_fast64_t late_latch_frames;
   atomic_uint_fast64_t direct_flips;
+  atomic_uint_fast64_t rt_anim_frames;
+  atomic_uint_fast64_t rt_vk_submits;
   atomic_int exec_mode;
 
   /* Lock-free Late Latching input delta for active dragged surface. */
@@ -66,11 +76,17 @@ struct RtCompositor
 };
 
 static uint64_t
-monotonic_us (void)
+monotonic_ns (void)
 {
   struct timespec ts;
   clock_gettime (CLOCK_MONOTONIC, &ts);
-  return (uint64_t) ts.tv_sec * 1000000ull + (uint64_t) ts.tv_nsec / 1000ull;
+  return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
+
+static uint64_t
+monotonic_us (void)
+{
+  return monotonic_ns () / 1000ull;
 }
 
 static void
@@ -138,6 +154,118 @@ wake_worker (RtCompositor *rt)
 }
 
 static void
+rt_submit_vk_frame_if_bound (RtCompositor *rt)
+{
+  RtVkPresentTarget tgt;
+  bool bound = false;
+
+  pthread_mutex_lock (&rt->vk_target_lock);
+  if (rt->has_vk_target && rt->vk_target.image != VK_NULL_HANDLE &&
+      rt->vk_target.image_view != VK_NULL_HANDLE &&
+      rt->vk_target.width > 0 && rt->vk_target.height > 0)
+    {
+      tgt = rt->vk_target;
+      bound = true;
+    }
+  pthread_mutex_unlock (&rt->vk_target_lock);
+
+  if (!bound || rt->rt_cmd == VK_NULL_HANDLE || rt->rt_fence == VK_NULL_HANDLE ||
+      !rt->context.vk.begin_rendering || !rt->context.vk.end_rendering ||
+      !rt->context.vk.submit2 || !rt->context.vk.barrier2)
+    return;
+
+  VkDevice dev = rt->context.vk.device;
+  vkResetFences (dev, 1, &rt->rt_fence);
+  vkResetCommandBuffer (rt->rt_cmd, 0);
+
+  VkCommandBufferBeginInfo bi = {
+    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+  };
+  if (vkBeginCommandBuffer (rt->rt_cmd, &bi) != VK_SUCCESS)
+    return;
+
+  VkImageMemoryBarrier2 to_att = {
+    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+    .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+    .srcAccessMask = 0,
+    .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+    .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    .image = tgt.image,
+    .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+  };
+  VkDependencyInfo dep_in = {
+    .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+    .imageMemoryBarrierCount = 1,
+    .pImageMemoryBarriers = &to_att,
+  };
+  rt->context.vk.barrier2 (rt->rt_cmd, &dep_in);
+
+  VkRenderingAttachmentInfo color = {
+    .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+    .imageView = tgt.image_view,
+    .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+    .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+  };
+  VkRenderingInfo ri = {
+    .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+    .renderArea = { { 0, 0 }, { tgt.width, tgt.height } },
+    .layerCount = 1,
+    .colorAttachmentCount = 1,
+    .pColorAttachments = &color,
+  };
+  rt->context.vk.begin_rendering (rt->rt_cmd, &ri);
+  rt->context.vk.end_rendering (rt->rt_cmd);
+
+  VkImageMemoryBarrier2 to_gen = {
+    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+    .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+    .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+    .dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+    .dstAccessMask = 0,
+    .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+    .image = tgt.image,
+    .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+  };
+  VkDependencyInfo dep_out = {
+    .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+    .imageMemoryBarrierCount = 1,
+    .pImageMemoryBarriers = &to_gen,
+  };
+  rt->context.vk.barrier2 (rt->rt_cmd, &dep_out);
+
+  if (vkEndCommandBuffer (rt->rt_cmd) != VK_SUCCESS)
+    return;
+
+  VkCommandBufferSubmitInfo cbsi = {
+    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+    .commandBuffer = rt->rt_cmd,
+  };
+  VkSubmitInfo2 si = {
+    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+    .commandBufferInfoCount = 1,
+    .pCommandBufferInfos = &cbsi,
+  };
+  if (rt->context.vk.submit2 (rt->context.vk.graphics_queue, 1, &si, rt->rt_fence) == VK_SUCCESS)
+    {
+      vkWaitForFences (dev, 1, &rt->rt_fence, VK_TRUE, 100000000ull);
+      atomic_fetch_add (&rt->rt_vk_submits, 1);
+      if (tgt.drm_fb_id != 0 &&
+          atomic_load_explicit (&rt->has_overlay_target, memory_order_acquire))
+        {
+          if (rt_present_pool_direct_flip (&rt->overlay_pool, 0, tgt.drm_fb_id, -1,
+                                           tgt.width, tgt.height,
+                                           0, 0, tgt.width, tgt.height))
+            atomic_fetch_add (&rt->direct_flips, 1);
+        }
+    }
+}
+
+static void
 process_snapshot_binning (RtCompositor *rt, ImmutableSceneSnapshot *snap, bool is_late_latch)
 {
   uint64_t t0 = monotonic_us ();
@@ -188,6 +316,22 @@ run (void *data)
   if (result == VK_SUCCESS)
     result = vkWaitForFences (rt->context.vk.device, 1, &rt->context.startup_fence,
                               VK_TRUE, UINT64_MAX);
+  if (result == VK_SUCCESS)
+    {
+      VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = rt->context.commands,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+      };
+      VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+      if (vkAllocateCommandBuffers (rt->context.vk.device, &cbai, &rt->rt_cmd) != VK_SUCCESS ||
+          vkCreateFence (rt->context.vk.device, &fci, NULL, &rt->rt_fence) != VK_SUCCESS)
+        {
+          rt->rt_cmd = VK_NULL_HANDLE;
+          rt->rt_fence = VK_NULL_HANDLE;
+        }
+    }
   atomic_store (&rt->result, result);
   sem_post (&rt->started); /* Return queue ownership and the completed probe result. */
   if (result != VK_SUCCESS)
@@ -200,7 +344,13 @@ run (void *data)
       int n_bypass = commit_bypass_fill_pollfds (&rt->bypass, &fds[1], slot_map,
                                                  BYPASS_MAX_SURFACES);
       int nfds = 1 + n_bypass;
-      int ready = poll (fds, (nfds_t) nfds, rt->measure_heartbeat ? 5 : -1);
+      int timeout_ms = -1;
+      if (rt->measure_heartbeat)
+        timeout_ms = 5;
+      else if (rt_anim_has_active (&rt->anims))
+        timeout_ms = 8; /* ~120Hz autonomous RT animation pacing */
+
+      int ready = poll (fds, (nfds_t) nfds, timeout_ms);
       ImmutableSceneSnapshot *snapshot;
 
       if (ready < 0)
@@ -236,7 +386,7 @@ run (void *data)
       if (snapshot)
         {
           /* Retain geometry-only copy (buf_ref NULLed) so RT thread can keep
-           * driving Late Latching & bypass frames while main thread is stalled. */
+           * driving Late Latching, animations & bypass frames during main stalls. */
           rt->active_copy = *snapshot;
           for (uint32_t i = 0; i < rt->active_copy.layer_count; i++)
             rt->active_copy.layers[i].buf_ref = NULL;
@@ -264,8 +414,9 @@ run (void *data)
             {
               if (fb_id != 0 && atomic_load_explicit (&rt->has_overlay_target, memory_order_acquire))
                 {
-                  if (rt_present_direct_flip (&rt->overlay_target, fb_id, sync_fd,
-                                              src_w, src_h, dst_x, dst_y, dst_w, dst_h))
+                  if (rt_present_pool_direct_flip (&rt->overlay_pool, (uint32_t) slot_map[i],
+                                                   fb_id, sync_fd,
+                                                   src_w, src_h, dst_x, dst_y, dst_w, dst_h))
                     atomic_fetch_add (&rt->direct_flips, 1);
                   sync_fd = -1;
                 }
@@ -274,16 +425,33 @@ run (void *data)
                   close (sync_fd);
                 }
               if (target_snap)
-                process_snapshot_binning (rt, target_snap, false);
+                {
+                  process_snapshot_binning (rt, target_snap, false);
+                  rt_submit_vk_frame_if_bound (rt);
+                }
             }
         }
 
-      /* 3. Handle independent input-thread Late Latching deltas during drags
+      /* 3. Drive autonomous RT-thread window animations (120Hz paced) while
+       * main thread may be stalled or idle. */
+      if (rt->have_active_copy && rt_anim_has_active (&rt->anims))
+        {
+          ImmutableSceneSnapshot animated = rt->active_copy;
+          if (rt_anim_apply (&rt->anims, &animated, monotonic_ns ()) > 0)
+            {
+              process_snapshot_binning (rt, &animated, false);
+              rt_submit_vk_frame_if_bound (rt);
+              atomic_fetch_add (&rt->rt_anim_frames, 1);
+            }
+        }
+
+      /* 4. Handle independent input-thread Late Latching deltas during drags
        * even when no new main-thread snapshot arrived (e.g. GJS GC stall). */
       if (atomic_exchange (&rt->latch_dirty, false) && rt->have_active_copy)
         {
           ImmutableSceneSnapshot latched = rt->active_copy;
           process_snapshot_binning (rt, &latched, true);
+          rt_submit_vk_frame_if_bound (rt);
         }
 
       atomic_fetch_add (&rt->heartbeats, 1);
@@ -304,6 +472,8 @@ rt_compositor_new (const TileVkDevice *vk, bool has_dedicated_async_compute,
   rt->measure_heartbeat = measure_heartbeat;
   tile_exec_init (&rt->executor, has_dedicated_async_compute);
   commit_bypass_init (&rt->bypass);
+  rt_anim_init (&rt->anims);
+  pthread_mutex_init (&rt->vk_target_lock, NULL);
   atomic_init (&rt->has_overlay_target, false);
   for (size_t i = 0; i < 3; i++)
     atomic_init (&rt->slots[i].ref_count, 0);
@@ -334,6 +504,8 @@ fail_pipe:
   close (rt->wake[0]);
   close (rt->wake[1]);
 fail_context:
+  pthread_mutex_destroy (&rt->vk_target_lock);
+  rt_anim_destroy (&rt->anims);
   commit_bypass_clear (&rt->bypass);
   tile_vk_context_clear (&rt->context);
   free (rt);
@@ -404,10 +576,73 @@ rt_compositor_set_kms_overlay_target (RtCompositor *rt,
   if (!rt)
     return false;
   atomic_store (&rt->has_overlay_target, false);
-  bool ok = rt_present_init_plane_target (&rt->overlay_target, drm_fd,
-                                          crtc_id, overlay_plane_id);
+  memset (&rt->overlay_pool, 0, sizeof (rt->overlay_pool));
+  bool ok = rt_present_pool_add_plane (&rt->overlay_pool, drm_fd,
+                                       crtc_id, overlay_plane_id);
   atomic_store_explicit (&rt->has_overlay_target, ok, memory_order_release);
   return ok;
+}
+
+bool
+rt_compositor_add_kms_overlay_plane (RtCompositor *rt,
+                                     int           drm_fd,
+                                     uint32_t      crtc_id,
+                                     uint32_t      overlay_plane_id)
+{
+  if (!rt)
+    return false;
+  bool ok = rt_present_pool_add_plane (&rt->overlay_pool, drm_fd,
+                                       crtc_id, overlay_plane_id);
+  if (ok)
+    atomic_store_explicit (&rt->has_overlay_target, true, memory_order_release);
+  return ok;
+}
+
+void
+rt_compositor_set_vk_target (RtCompositor            *rt,
+                             const RtVkPresentTarget *target)
+{
+  if (!rt)
+    return;
+  pthread_mutex_lock (&rt->vk_target_lock);
+  if (target && target->image != VK_NULL_HANDLE && target->image_view != VK_NULL_HANDLE)
+    {
+      rt->vk_target = *target;
+      rt->has_vk_target = true;
+    }
+  else
+    {
+      memset (&rt->vk_target, 0, sizeof (rt->vk_target));
+      rt->has_vk_target = false;
+    }
+  pthread_mutex_unlock (&rt->vk_target_lock);
+}
+
+bool
+rt_compositor_start_anim (RtCompositor *rt,
+                          uint64_t      surface_id,
+                          const float   start_rect[4],
+                          const float   end_rect[4],
+                          float         start_opacity,
+                          float         end_opacity,
+                          uint64_t      duration_us)
+{
+  if (!rt || duration_us == 0)
+    return false;
+  bool ok = rt_anim_start (&rt->anims, surface_id, start_rect, end_rect,
+                           start_opacity, end_opacity,
+                           monotonic_ns (), duration_us * 1000ull);
+  if (ok)
+    wake_worker (rt);
+  return ok;
+}
+
+void
+rt_compositor_cancel_anim (RtCompositor *rt, uint64_t surface_id)
+{
+  if (!rt)
+    return;
+  rt_anim_cancel (&rt->anims, surface_id);
 }
 
 bool
@@ -491,6 +726,8 @@ rt_compositor_get_stats (RtCompositor *rt)
     .late_latch_frames = atomic_load (&rt->late_latch_frames),
     .bypass_delivered = atomic_load (&rt->bypass.total_delivered),
     .direct_flips = atomic_load (&rt->direct_flips),
+    .rt_anim_frames = atomic_load (&rt->rt_anim_frames),
+    .rt_vk_submits = atomic_load (&rt->rt_vk_submits),
     .exec_mode = (TileExecMode) atomic_load (&rt->exec_mode),
     .realtime = policy >= 0 && ((policy & ~SCHED_RESET_ON_FORK) == SCHED_FIFO ||
                                 (policy & ~SCHED_RESET_ON_FORK) == SCHED_RR),
@@ -504,6 +741,10 @@ rt_compositor_free (RtCompositor *rt)
   atomic_store (&rt->stop, true);
   wake_worker (rt);
   pthread_join (rt->thread, NULL);
+  if (rt->rt_fence != VK_NULL_HANDLE)
+    vkDestroyFence (rt->context.vk.device, rt->rt_fence, NULL);
+  pthread_mutex_destroy (&rt->vk_target_lock);
+  rt_anim_destroy (&rt->anims);
   commit_bypass_clear (&rt->bypass);
   drain_recycled (&rt->recycled);
   for (size_t i = 0; i < 3; i++)

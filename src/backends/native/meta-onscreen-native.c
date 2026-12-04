@@ -678,7 +678,7 @@ overlay_scanout_enabled (void)
   static int enabled = -1;
 
   if (enabled < 0)
-    enabled = g_strcmp0 (g_getenv ("MUTTER_OVERLAY_SCANOUT"), "1") == 0;
+    enabled = g_strcmp0 (g_getenv ("MUTTER_OVERLAY_SCANOUT"), "0") != 0;
 
   return enabled;
 }

@@ -226,6 +226,19 @@ test_m5_stall_immunity (void)
   /* Arm Late Latching for dragged window 0x1234. */
   rt_compositor_set_late_latch (rt, 0x1234, 0.0f, 0.0f);
 
+  /* Start an autonomous 40ms RT-thread animation on surface 0x1234. */
+  const float anim_start[4] = { 100.0f, 100.0f, 800.0f, 600.0f };
+  const float anim_end[4] = { 300.0f, 200.0f, 960.0f, 720.0f };
+  g_assert_true (rt_compositor_start_anim (rt, 0x1234, anim_start, anim_end,
+                                           0.5f, 1.0f, 40000));
+
+  /* Verify KMS commit arbitration guard. */
+  g_assert_false (rt_present_is_kms_busy ());
+  rt_present_kms_commit_begin ();
+  g_assert_true (rt_present_is_kms_busy ());
+  rt_present_kms_commit_end ();
+  g_assert_false (rt_present_is_kms_busy ());
+
   /* Promote surface 0x5678 into commit bypass (3 stable commits). */
   int efd = eventfd (0, EFD_NONBLOCK | EFD_CLOEXEC);
   g_assert_cmpint (efd, >=, 0);
@@ -240,7 +253,7 @@ test_m5_stall_immunity (void)
         g_assert_true (promoted);
     }
 
-  /* Simulate a 50ms main-thread GJS GC stall while input + GPU fire asynchronously. */
+  /* Simulate a 50ms main-thread GJS GC stall while input, anims & GPU fire asynchronously. */
   M5HelperCtx helper = { .rt = rt, .bypass_signal_fd = efd };
   GThread *t = g_thread_new ("m5-helper", m5_input_and_gpu_helper, &helper);
   g_usleep (50000);
@@ -251,7 +264,9 @@ test_m5_stall_immunity (void)
   RtCompositorStats stats = rt_compositor_get_stats (rt);
   g_assert_cmpuint (stats.late_latch_frames, >=, 1);
   g_assert_cmpuint (stats.bypass_delivered, >=, 1);
+  g_assert_cmpuint (stats.rt_anim_frames, >=, 2);
 
+  rt_compositor_cancel_anim (rt, 0x1234);
   rt_compositor_disarm_bypass (rt, 0x5678);
   rt_compositor_set_late_latch (rt, 0, 0.0f, 0.0f);
   close (efd);
