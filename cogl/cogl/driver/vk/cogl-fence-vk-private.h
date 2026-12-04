@@ -60,6 +60,8 @@ struct _CoglVkFenceTicket
   VkCommandBuffer deferred_cb;
   /* Imported wait semaphores remain alive until submission completion. */
   GArray *wait_semaphores; /* VkSemaphore */
+  GPtrArray *tile_batches; /* reusable batch slots referenced by tile draws */
+  GPtrArray *tile_blur_sets; /* reusable descriptor sets referenced by blur dispatches */
   GArray *transient_buffers; /* CoglVkTransientBuffer, owned until completion */
   /* Freed while this or an earlier submit may still use them; destroyed once
    * the point is observed signaled (cogl_driver_vk_retire_list). */

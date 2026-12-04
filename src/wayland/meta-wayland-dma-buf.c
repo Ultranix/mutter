@@ -56,6 +56,7 @@
 #include "wayland/meta-wayland-versions.h"
 #include "wayland/meta-wayland-linux-drm-syncobj.h"
 
+#include "backends/native/meta-crtc-kms.h"
 #include "backends/native/meta-drm-buffer-gbm.h"
 #include "backends/native/meta-kms-device.h"
 #include "backends/native/meta-kms-plane.h"
@@ -579,14 +580,14 @@ has_modifier (GArray   *modifiers,
 }
 
 static gboolean
-crtc_supports_modifier (MetaCrtcKms *crtc_kms,
-                        uint32_t     drm_format,
-                        uint64_t     drm_modifier)
+plane_supports_modifier (MetaKmsPlane *plane,
+                         uint32_t      drm_format,
+                         uint64_t      drm_modifier)
 {
-  MetaKmsPlane *plane = meta_crtc_kms_get_assigned_primary_plane (crtc_kms);
   GArray *crtc_modifiers;
 
-  g_return_val_if_fail (plane, FALSE);
+  if (!plane)
+    return FALSE;
 
   if (!meta_kms_plane_is_format_supported (plane, drm_format))
     return FALSE;
@@ -599,6 +600,23 @@ crtc_supports_modifier (MetaCrtcKms *crtc_kms,
     return FALSE;
 
   return has_modifier (crtc_modifiers, drm_modifier);
+}
+
+static gboolean
+crtc_supports_modifier (MetaCrtcKms *crtc_kms,
+                        uint32_t     drm_format,
+                        uint64_t     drm_modifier)
+{
+  if (plane_supports_modifier (meta_crtc_kms_get_assigned_primary_plane (crtc_kms),
+                               drm_format, drm_modifier))
+    return TRUE;
+
+  if (g_strcmp0 (g_getenv ("MUTTER_OVERLAY_SCANOUT"), "1") == 0 &&
+      plane_supports_modifier (meta_crtc_kms_get_assigned_overlay_plane (crtc_kms),
+                               drm_format, drm_modifier))
+    return TRUE;
+
+  return FALSE;
 }
 
 CoglScanout *

@@ -25,8 +25,12 @@
 #include "backends/native/meta-kms-device-private.h"
 #include "backends/native/meta-kms-mode-private.h"
 #include "backends/native/meta-kms-plane-private.h"
+#include "backends/native/meta-drm-buffer-private.h"
 #include "backends/native/meta-kms-private.h"
 #include "backends/native/meta-kms-update-private.h"
+#ifdef HAVE_VULKAN
+#include "rt-engine/rt_present.h"
+#endif
 
 typedef gboolean (* MetaKmsAtomicProcessFunc) (MetaKmsImplDevice  *impl_device,
                                                MetaKmsUpdate      *update,
@@ -36,11 +40,26 @@ typedef gboolean (* MetaKmsAtomicProcessFunc) (MetaKmsImplDevice  *impl_device,
                                                gpointer            user_data,
                                                GError            **error);
 
+/* Compare the full topology, including memory-plane layout, so collisions
+ * cannot turn a different hardware configuration into a validation hit. */
+typedef struct
+{
+  uint64_t generation, modifier[4], zpos;
+  uint32_t width, height, format, offsets[4], strides[4], memory_plane[4];
+  uint32_t crtc, plane, flags, rotation, encoding, range;
+  MetaFixed16Rectangle src;
+  MtkRectangle dst;
+} OverlayTopology;
+
 struct _MetaKmsImplDeviceAtomic
 {
   MetaKmsImplDevice parent;
 
   GHashTable *page_flip_datas;
+  OverlayTopology tested[32];
+  unsigned int n_tested;
+  OverlayTopology committed;
+  gboolean have_committed;
 };
 
 static GInitableIface *initable_parent_iface;
@@ -735,6 +754,11 @@ process_plane_assignment (MetaKmsImplDevice  *impl_device,
         }
     }
 
+  if (plane_assignment->set_zpos &&
+      !add_plane_property (impl_device, plane, req, META_KMS_PLANE_PROP_ZPOS,
+                           plane_assignment->zpos, error))
+    return FALSE;
+
   if (plane_assignment->rotation)
     {
       meta_topic (META_DEBUG_KMS,
@@ -1205,11 +1229,68 @@ disable_planes_and_connectors (MetaKmsImplDevice  *impl_device,
   return TRUE;
 }
 
+static gboolean
+get_overlay_topology (MetaKmsImplDevice *device,
+                      MetaKmsUpdate     *update,
+                      OverlayTopology   *key)
+{
+  GList *list = meta_kms_update_get_plane_assignments (update);
+  MetaKmsPlaneAssignment *a;
+  const MetaDrmFbArgs *layout;
+
+  if (!list || list->next || meta_kms_update_get_mode_sets (update) ||
+      meta_kms_update_get_needs_modeset (update) ||
+      meta_kms_update_get_crtc_updates (update) ||
+      meta_kms_update_get_connector_updates (update) ||
+      meta_kms_update_get_crtc_color_updates (update))
+    return FALSE;
+
+  a = list->data;
+  if (!a->buffer || a->fb_damage || a->cursor_hotspot.has_update ||
+      meta_kms_plane_get_plane_type (a->plane) != META_KMS_PLANE_TYPE_OVERLAY)
+    return FALSE;
+  layout = meta_drm_buffer_get_explicit_layout (a->buffer);
+  if (!layout)
+    return FALSE;
+
+  memset (key, 0, sizeof (*key));
+  key->generation = meta_kms_impl_device_get_state_generation (device);
+  key->crtc = meta_kms_crtc_get_id (a->crtc);
+  key->plane = meta_kms_plane_get_id (a->plane);
+  key->src = a->src_rect;
+  key->dst = a->dst_rect;
+  key->flags = a->flags;
+  key->rotation = a->rotation;
+  key->encoding = a->color_encoding.has_update ? a->color_encoding.value + 1 : 0;
+  key->range = a->color_range.has_update ? a->color_range.value + 1 : 0;
+  key->zpos = a->set_zpos ? a->zpos : UINT64_MAX;
+  key->width = layout->width;
+  key->height = layout->height;
+  key->format = layout->format;
+  for (unsigned int i = 0; i < G_N_ELEMENTS (layout->handles); i++)
+    {
+      if (!layout->handles[i])
+        continue;
+      unsigned int j = 0;
+      while (layout->handles[j] != layout->handles[i])
+        j++;
+      key->memory_plane[i] = j + 1;
+      key->modifier[i] = layout->modifiers[i];
+      key->strides[i] = layout->strides[i];
+      key->offsets[i] = layout->offsets[i];
+    }
+  return TRUE;
+}
+
 static MetaKmsFeedback *
 meta_kms_impl_device_atomic_process_update (MetaKmsImplDevice *impl_device,
                                             MetaKmsUpdate     *update,
                                             MetaKmsUpdateFlag  flags)
 {
+  MetaKmsImplDeviceAtomic *atomic = META_KMS_IMPL_DEVICE_ATOMIC (impl_device);
+  OverlayTopology key;
+  gboolean cacheable, hit = FALSE;
+  gboolean test = (flags & META_KMS_UPDATE_FLAG_TEST_ONLY) != 0;
   GError *error = NULL;
   GList *failed_planes = NULL;
   drmModeAtomicReq *req;
@@ -1303,12 +1384,56 @@ meta_kms_impl_device_atomic_process_update (MetaKmsImplDevice *impl_device,
               commit_flags_string (commit_flags));
 
   fd = meta_kms_impl_device_get_fd (impl_device);
-  ret = drmModeAtomicCommit (fd, req, commit_flags, impl_device);
+  cacheable = get_overlay_topology (impl_device, update, &key);
+  if (test && cacheable && !meta_kms_update_get_page_flip_listeners (update))
+    {
+      for (unsigned int i = 0; i < atomic->n_tested; i++)
+        if (memcmp (&key, &atomic->tested[i], sizeof (key)) == 0)
+          {
+            memmove (&atomic->tested[1], &atomic->tested[0], i * sizeof (key));
+            atomic->tested[0] = key;
+            hit = TRUE;
+            meta_topic (META_DEBUG_KMS, "[atomic] Reusing overlay test for plane %u", key.plane);
+            break;
+          }
+    }
+  if (hit)
+    {
+      ret = 0;
+    }
+  else
+    {
+#ifdef HAVE_VULKAN
+      if (!test)
+        rt_present_kms_commit_begin ();
+#endif
+      ret = drmModeAtomicCommit (fd, req, commit_flags, impl_device);
+#ifdef HAVE_VULKAN
+      if (!test)
+        rt_present_kms_commit_end ();
+#endif
+    }
   if (ret < 0)
     {
       g_set_error (&error, G_IO_ERROR, g_io_error_from_errno (-ret),
                    "drmModeAtomicCommit: %s", g_strerror (-ret));
       goto err;
+    }
+
+  if (!test)
+    {
+      if (!cacheable || !atomic->have_committed ||
+          memcmp (&key, &atomic->committed, sizeof (key)) != 0)
+        atomic->n_tested = 0;
+      atomic->have_committed = cacheable;
+      if (cacheable)
+        atomic->committed = key;
+    }
+  else if (cacheable && !hit)
+    {
+      atomic->n_tested = MIN (G_N_ELEMENTS (atomic->tested), atomic->n_tested + 1);
+      memmove (&atomic->tested[1], &atomic->tested[0], (atomic->n_tested - 1) * sizeof (key));
+      atomic->tested[0] = key;
     }
 
   drmModeAtomicFree (req);
@@ -1327,6 +1452,8 @@ meta_kms_impl_device_atomic_process_update (MetaKmsImplDevice *impl_device,
   return meta_kms_feedback_new_passed (NULL);
 
 err:
+  atomic->n_tested = 0;
+  atomic->have_committed = FALSE;
   meta_topic (META_DEBUG_KMS, "[atomic] KMS update failed: %s", error->message);
 
   if (req)
@@ -1345,6 +1472,8 @@ meta_kms_impl_device_atomic_disable (MetaKmsImplDevice *impl_device)
   int fd;
   int ret;
 
+  META_KMS_IMPL_DEVICE_ATOMIC (impl_device)->n_tested = 0;
+  META_KMS_IMPL_DEVICE_ATOMIC (impl_device)->have_committed = FALSE;
   meta_topic (META_DEBUG_KMS, "[atomic] Disabling '%s'",
               meta_kms_impl_device_get_path (impl_device));
 

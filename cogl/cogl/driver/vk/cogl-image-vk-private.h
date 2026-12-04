@@ -75,6 +75,7 @@ struct _CoglVkImage
   CoglVkImage *cold_rgba;
   /* Linear HOST_VISIBLE upload path (SIZE/bitmap textures). */
   gboolean host_visible;
+  gboolean blur_storage;
   /* Some command buffer has recorded a barrier on it, so the GPU may still
    * be reading it; until then the CPU may write a host-visible image in
    * place without waiting. */

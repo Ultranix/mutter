@@ -18,6 +18,7 @@
  */
 
 #include "config.h"
+#include "cogl/driver/vk/cogl-vk-recovery-private.h"
 
 #include "cogl/driver/vk/cogl-framebuffer-vk-private.h"
 #include "cogl/driver/vk/cogl-driver-vk-private.h"
@@ -598,7 +599,7 @@ cogl_framebuffer_vk_apply_driver_config (CoglFramebufferVk                 *fb,
     cfg && cfg->disable_depth_and_stencil;
 }
 
-static CoglVkPass * ensure_pass (CoglDriverVk *driver_vk);
+
 
 /* MSAA samples source (no public Cogl getter/setter exists — GL offscreen
  * allocate never sets sample count; only disable_depth_and_stencil is in
@@ -735,7 +736,7 @@ maybe_resolve_msaa (CoglFramebufferVk *fb_vk,
   if (fb_vk->ms_color->samples <= VK_SAMPLE_COUNT_1_BIT)
     return;
 
-  pass = ensure_pass (driver_vk);
+  pass = cogl_driver_vk_ensure_pass (driver_vk);
   if (!pass)
     return;
   if (!cogl_vk_cmd_resolve_image (pass, fb_vk->ms_color, fb_vk->color, &error))
@@ -745,8 +746,8 @@ maybe_resolve_msaa (CoglFramebufferVk *fb_vk,
     }
 }
 
-static CoglVkPass *
-ensure_pass (CoglDriverVk *driver_vk)
+CoglVkPass *
+cogl_driver_vk_ensure_pass (CoglDriverVk *driver_vk)
 {
   g_autoptr (GError) error = NULL;
 
@@ -879,7 +880,7 @@ cogl_framebuffer_vk_clear (CoglFramebufferDriver *driver,
 
   /* Target allocation/rebinding can submit and retire the previous pass. */
   color_target = prepare_draw_targets (fb_vk, driver_vk);
-  pass = ensure_pass (driver_vk);
+  pass = cogl_driver_vk_ensure_pass (driver_vk);
   if (!pass)
     return;
   if (!color_target)
@@ -1174,6 +1175,8 @@ cogl_framebuffer_vk_finish (CoglFramebufferDriver *driver)
       VkResult res = vkQueueWaitIdle (driver_vk->vk_device->graphics_queue);
 
       cogl_vk_device_note_vk_result (driver_vk->vk_device, res);
+      if (res == VK_ERROR_DEVICE_LOST && driver_vk->recovery_resources)
+        return;
       if (res != VK_SUCCESS)
         g_error ("Cogl Vulkan: finish failed (%d)", (int) res);
     }
@@ -1547,7 +1550,7 @@ cogl_framebuffer_vk_draw_attributes (CoglFramebufferDriver  *driver,
   cache = driver_vk->pipeline_cache;
   /* Target allocation/rebinding can submit and retire the previous pass. */
   color_target = prepare_draw_targets (fb_vk, driver_vk);
-  pass = ensure_pass (driver_vk);
+  pass = cogl_driver_vk_ensure_pass (driver_vk);
   if (!pass)
     goto out;
   cogl_pipeline_get_color (pipeline, &pipe_color);
@@ -1850,7 +1853,7 @@ cogl_framebuffer_vk_draw_indexed_attributes (CoglFramebufferDriver  *driver,
   cache = driver_vk->pipeline_cache;
   /* Target allocation/rebinding can submit and retire the previous pass. */
   color_target = prepare_draw_targets (fb_vk, driver_vk);
-  pass = ensure_pass (driver_vk);
+  pass = cogl_driver_vk_ensure_pass (driver_vk);
   if (!pass)
     goto out;
   setup = cogl_vk_pipeline_cache_get_format_setup (
@@ -2525,7 +2528,7 @@ cogl_framebuffer_vk_blit (CoglFramebufferDriver *driver,
   if (!driver_vk)
     return FALSE;
 
-  pass = ensure_pass (driver_vk);
+  pass = cogl_driver_vk_ensure_pass (driver_vk);
   if (!pass)
     return FALSE;
 
@@ -2574,6 +2577,49 @@ destroy_color_framebuffer (CoglVkImage *color)
   color->framebuffer_ds = NULL;
 }
 
+void
+cogl_framebuffer_vk_forget_borrowed_targets (CoglFramebufferVk *fb)
+{
+  /* An adopted multisample image may be owned by another framebuffer.
+   * Break all framebuffer/attachment links before releasing any owners. */
+  destroy_color_framebuffer (fb->color);
+  destroy_color_framebuffer (fb->ms_color);
+  if (fb->color)
+    fb->color->attached_depth_stencil = NULL;
+  if (fb->ms_color)
+    fb->ms_color->attached_depth_stencil = NULL;
+  if (!fb->owns_color)
+    fb->color = NULL;
+  if (!fb->owns_ms_color)
+    fb->ms_color = NULL;
+}
+
+void
+cogl_framebuffer_vk_release_targets (CoglFramebufferVk *fb_vk)
+{
+  /* VkFramebuffer references the DS image view — destroy before DS free. */
+  destroy_color_framebuffer (fb_vk->color);
+  destroy_color_framebuffer (fb_vk->ms_color);
+
+  if (fb_vk->color)
+    fb_vk->color->attached_depth_stencil = NULL;
+  if (fb_vk->ms_color)
+    fb_vk->ms_color->attached_depth_stencil = NULL;
+
+  fb_vk->depth_stencil = NULL;
+  g_clear_pointer (&fb_vk->renderbuffers, cogl_vk_renderbuffers_unref);
+
+  if (fb_vk->owns_ms_color)
+    g_clear_pointer (&fb_vk->ms_color, cogl_vk_image_free);
+  else
+    fb_vk->ms_color = NULL;
+
+  if (fb_vk->owns_color)
+    g_clear_pointer (&fb_vk->color, cogl_vk_image_free);
+  else
+    fb_vk->color = NULL;
+}
+
 static void
 cogl_framebuffer_vk_dispose (GObject *object)
 {
@@ -2614,27 +2660,7 @@ cogl_framebuffer_vk_dispose (GObject *object)
         }
     }
 
-  /* VkFramebuffer references the DS image view — destroy before DS free. */
-  destroy_color_framebuffer (fb_vk->color);
-  destroy_color_framebuffer (fb_vk->ms_color);
-
-  if (fb_vk->color)
-    fb_vk->color->attached_depth_stencil = NULL;
-  if (fb_vk->ms_color)
-    fb_vk->ms_color->attached_depth_stencil = NULL;
-
-  fb_vk->depth_stencil = NULL;
-  g_clear_pointer (&fb_vk->renderbuffers, cogl_vk_renderbuffers_unref);
-
-  if (fb_vk->owns_ms_color)
-    g_clear_pointer (&fb_vk->ms_color, cogl_vk_image_free);
-  else
-    fb_vk->ms_color = NULL;
-
-  if (fb_vk->owns_color)
-    g_clear_pointer (&fb_vk->color, cogl_vk_image_free);
-  else
-    fb_vk->color = NULL;
+  cogl_framebuffer_vk_release_targets (fb_vk);
 
   G_OBJECT_CLASS (cogl_framebuffer_vk_parent_class)->dispose (object);
 }

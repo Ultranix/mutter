@@ -119,3 +119,7 @@ _cogl_journal_try_read_pixel (CoglJournal *journal,
                               int y,
                               CoglBitmap *bitmap,
                               gboolean *found_intersection);
+
+void _cogl_journal_entry_to_screen_polygon (CoglFramebuffer *framebuffer,
+                                           const CoglJournalEntry *entry,
+                                           float *vertices, float *poly);

@@ -353,11 +353,22 @@ cogl_vk_dmabuf_image_usage (uint32_t fourcc)
   return usage;
 }
 
-/* Gen12 CCS (especially RC_CCS_CC) needs the aux plane and the clear-color
- * plane. ANV samples the opaque window, but the fast-cleared shadow margin
- * comes back as a solid blue ring. Do not advertise those modifiers when
- * the compositor samples with Vulkan; single-plane Y-tiled and linear stay.
+/* Intel CCS modifiers carry an aux plane and, for *_CC, a clear-color plane.
+ * Older ANV builds were seen sampling fast-cleared regions of imported CCS
+ * buffers with the wrong clear color (a solid blue ring around client
+ * shadows); COGL_VK_DISABLE_INTEL_CCS=1 stops advertising them.
  */
+static gboolean
+intel_ccs_disabled (void)
+{
+  static int disabled = -1;
+
+  if (disabled < 0)
+    disabled = g_strcmp0 (g_getenv ("COGL_VK_DISABLE_INTEL_CCS"), "1") == 0;
+
+  return disabled;
+}
+
 static gboolean
 intel_ccs_modifier (uint64_t modifier)
 {
@@ -438,7 +449,7 @@ cogl_vk_dmabuf_format_supported (CoglVkDevice     *device,
     return FALSE;
   if (modifier == DRM_FORMAT_MOD_INVALID)
     modifier = DRM_FORMAT_MOD_LINEAR;
-  if (intel_ccs_modifier (modifier))
+  if (intel_ccs_modifier (modifier) && intel_ccs_disabled ())
     return FALSE;
   if (device->has_drm_modifiers)
     {

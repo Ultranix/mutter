@@ -84,6 +84,11 @@ OPT (WIREFRAME,
      "wireframe",
      N_("Show wireframes"),
      N_("Add wire outlines for all geometry"))
+OPT (DISABLE_TILE_BATCHING,
+     N_("Root Cause"),
+     "disable-tile-batching",
+     N_("Disable Vulkan tile batching"),
+     N_("Draw eligible journals with the ordinary Vulkan pipelines"))
 OPT (DISABLE_BATCHING,
      N_("Root Cause"),
      "disable-batching",

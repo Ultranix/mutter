@@ -33,6 +33,10 @@ struct _CoglDriverVk
 {
   CoglDriver parent_instance;
   CoglVkDevice *vk_device;
+  GHashTable *recovery_resources; /* weak keys, opt-in */
+  guint recovery_source;
+  guint recovery_attempts;
+  gboolean recovering;
   CoglVkPipelineCache *pipeline_cache;
   CoglVkDmabufMemo *dmabuf_memo;
   CoglVkPass *current_pass;
@@ -89,6 +93,8 @@ COGL_EXPORT CoglVkPipelineCache * cogl_driver_vk_peek_pipeline_cache (CoglDriver
 /* Per-entry sampler, or pipeline-cache default when entry unknown. */
 VkSampler cogl_driver_vk_peek_sampler (CoglDriverVk                *driver,
                                        const CoglSamplerCacheEntry *entry);
+
+CoglVkPass * cogl_driver_vk_ensure_pass (CoglDriverVk *driver);
 
 void cogl_driver_vk_store_sync_fd_from_pass (CoglDriverVk *driver);
 

@@ -49,6 +49,11 @@ struct _CoglScanout
   gboolean has_src_rect;
   graphene_rect_t src_rect;
   MtkRectangle dst_rect;
+
+  /* 0 = primary plane (fullscreen direct scanout). Non-zero selects a
+   * DRM overlay plane by id for non-fullscreen scanout. */
+  uint32_t plane_id;
+  int64_t zpos;
 };
 
 G_DEFINE_FINAL_TYPE (CoglScanout, cogl_scanout, G_TYPE_OBJECT);
@@ -148,6 +153,19 @@ cogl_scanout_get_dst_rect (CoglScanout  *scanout,
   *dst_rect = scanout->dst_rect;
 }
 
+uint32_t
+cogl_scanout_get_plane_id (CoglScanout *scanout)
+{
+  return scanout->plane_id;
+}
+
+void
+cogl_scanout_set_plane_id (CoglScanout *scanout,
+                           uint32_t     plane_id)
+{
+  scanout->plane_id = plane_id;
+}
+
 static void
 cogl_scanout_finalize (GObject *object)
 {
@@ -177,4 +195,17 @@ cogl_scanout_class_init (CoglScanoutClass *klass)
 static void
 cogl_scanout_init (CoglScanout *scanout)
 {
+  scanout->zpos = -1;
+}
+
+void
+cogl_scanout_set_zpos (CoglScanout *scanout, int64_t zpos)
+{
+  scanout->zpos = zpos;
+}
+
+int64_t
+cogl_scanout_get_zpos (CoglScanout *scanout)
+{
+  return scanout->zpos;
 }

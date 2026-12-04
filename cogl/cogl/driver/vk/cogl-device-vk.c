@@ -18,6 +18,7 @@
  */
 
 #include "config.h"
+#include "cogl/driver/vk/cogl-vk-recovery-private.h"
 
 #include "cogl/driver/vk/cogl-pipeline-vk-vbo-private.h"
 
@@ -307,6 +308,40 @@ collect_device_extensions (VkPhysicalDevice   phys,
                        (gpointer) VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME);
     }
 
+  dev->has_descriptor_indexing = dev->api_version >= VK_API_VERSION_1_2;
+  if (!dev->has_descriptor_indexing &&
+      extension_in_list (VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME, props, count))
+    {
+      g_ptr_array_add (names, (gpointer) VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+      dev->has_descriptor_indexing = TRUE;
+    }
+
+  dev->has_synchronization2 = dev->api_version >= VK_API_VERSION_1_3;
+  if (!dev->has_synchronization2 &&
+      extension_in_list (VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, props, count))
+    {
+      g_ptr_array_add (names, (gpointer) VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+      dev->has_synchronization2 = TRUE;
+    }
+
+  dev->has_dynamic_rendering = dev->api_version >= VK_API_VERSION_1_3;
+  if (!dev->has_dynamic_rendering &&
+      extension_in_list (VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, props, count))
+    {
+      if (dev->api_version >= VK_API_VERSION_1_2)
+        dev->has_dynamic_rendering = TRUE;
+      else if (extension_in_list (VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME, props, count) &&
+               extension_in_list (VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME, props, count))
+        {
+          g_ptr_array_add (names, (gpointer) VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+          g_ptr_array_add (names, (gpointer) VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
+          dev->has_dynamic_rendering = TRUE;
+        }
+      if (dev->has_dynamic_rendering)
+        g_ptr_array_add (names, (gpointer) VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+    }
+
+  dev->has_timeline_semaphore = dev->api_version >= VK_API_VERSION_1_2;
   if (extension_in_list (VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, props, count))
     {
       g_ptr_array_add (names, (gpointer) VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
@@ -323,6 +358,14 @@ collect_device_extensions (VkPhysicalDevice   phys,
     }
 
   /* EGL contexts ask for HIGH too; without this a busy client delays us. */
+#ifdef VK_KHR_global_priority
+  if (extension_in_list (VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME, props, count))
+    {
+      g_ptr_array_add (names, (gpointer) VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
+      dev->has_global_priority = TRUE;
+    }
+  else
+#endif
   if (extension_in_list (VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME, props, count))
     {
       g_ptr_array_add (names, (gpointer) VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME);
@@ -363,6 +406,162 @@ collect_device_extensions (VkPhysicalDevice   phys,
   *out_count = names->len;
   *out_names = (const char **) g_ptr_array_free (g_steal_pointer (&names), FALSE);
   return TRUE;
+}
+
+typedef struct
+{
+  uint32_t graphics_queue_count;
+  uint32_t compute_family;
+  uint32_t compute_index;
+  gboolean dedicated_compute;
+  uint32_t transfer_family;
+  gboolean dedicated_transfer;
+} CoglVkQueuePlan;
+
+static void
+plan_queues (const VkQueueFamilyProperties *families,
+             uint32_t                       n_families,
+             uint32_t                       graphics_family,
+             CoglVkQueuePlan               *plan)
+{
+  uint32_t i;
+
+  *plan = (CoglVkQueuePlan) {
+    .graphics_queue_count = 1,
+    .compute_family = VK_QUEUE_FAMILY_IGNORED,
+    .transfer_family = graphics_family,
+  };
+
+  for (i = 0; i < n_families; i++)
+    {
+      VkQueueFlags flags = families[i].queueFlags;
+
+      if (i == graphics_family || families[i].queueCount == 0)
+        continue;
+
+      if (!plan->dedicated_compute &&
+          (flags & VK_QUEUE_COMPUTE_BIT) && !(flags & VK_QUEUE_GRAPHICS_BIT))
+        {
+          plan->compute_family = i;
+          plan->dedicated_compute = TRUE;
+        }
+      if (plan->compute_family == VK_QUEUE_FAMILY_IGNORED && (flags & VK_QUEUE_COMPUTE_BIT))
+        plan->compute_family = i;
+      if (!plan->dedicated_transfer &&
+          (flags & VK_QUEUE_TRANSFER_BIT) &&
+          !(flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)))
+        {
+          plan->transfer_family = i;
+          plan->dedicated_transfer = TRUE;
+        }
+    }
+
+  if (!plan->dedicated_compute && graphics_family < n_families &&
+      (families[graphics_family].queueFlags & VK_QUEUE_COMPUTE_BIT))
+    {
+      if (families[graphics_family].queueCount >= 2)
+        {
+          plan->compute_family = graphics_family;
+          plan->compute_index = 1;
+          plan->graphics_queue_count = 2;
+        }
+      else if (plan->compute_family == VK_QUEUE_FAMILY_IGNORED)
+        plan->compute_family = graphics_family;
+    }
+}
+
+typedef struct
+{
+  VkPhysicalDeviceDescriptorIndexingFeatures indexing;
+  VkPhysicalDeviceDynamicRenderingFeatures rendering;
+  VkPhysicalDeviceSynchronization2Features sync2;
+  VkPhysicalDeviceTimelineSemaphoreFeatures timeline;
+} CoglVkFeatures;
+
+/* The individual feature structures are valid for both promoted core
+ * features and their extensions. Query the same chain we will enable. */
+static void *
+select_device_features (CoglVkDevice *dev, CoglVkFeatures *features)
+{
+  VkPhysicalDeviceFeatures2 query = {
+    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+  };
+  VkPhysicalDeviceDescriptorIndexingFeatures *indexing = &features->indexing;
+
+  if (dev->has_timeline_semaphore)
+    {
+      features->timeline.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+      features->timeline.pNext = query.pNext;
+      query.pNext = &features->timeline;
+    }
+  if (dev->has_dynamic_rendering)
+    {
+      features->rendering.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+      features->rendering.pNext = query.pNext;
+      query.pNext = &features->rendering;
+    }
+  if (dev->has_synchronization2)
+    {
+      features->sync2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+      features->sync2.pNext = query.pNext;
+      query.pNext = &features->sync2;
+    }
+  if (dev->has_descriptor_indexing)
+    {
+      indexing->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+      indexing->pNext = query.pNext;
+      query.pNext = indexing;
+    }
+
+  vkGetPhysicalDeviceFeatures2 (dev->physical_device, &query);
+  dev->has_timeline_semaphore = features->timeline.timelineSemaphore;
+  dev->has_dynamic_rendering = features->rendering.dynamicRendering;
+  dev->has_synchronization2 = features->sync2.synchronization2;
+  dev->has_descriptor_indexing = indexing->runtimeDescriptorArray &&
+                                 indexing->descriptorBindingPartiallyBound &&
+                                 indexing->shaderSampledImageArrayNonUniformIndexing;
+  dev->has_descriptor_update_after_bind =
+    dev->has_descriptor_indexing && indexing->descriptorBindingSampledImageUpdateAfterBind;
+
+  /* Do not implicitly enable unrelated descriptor types from the query. */
+  *indexing = (VkPhysicalDeviceDescriptorIndexingFeatures) {
+    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,
+    .pNext = indexing->pNext,
+    .runtimeDescriptorArray = dev->has_descriptor_indexing,
+    .descriptorBindingPartiallyBound = dev->has_descriptor_indexing,
+    .shaderSampledImageArrayNonUniformIndexing = dev->has_descriptor_indexing,
+    .descriptorBindingVariableDescriptorCount =
+      dev->has_descriptor_indexing && indexing->descriptorBindingVariableDescriptorCount,
+    .descriptorBindingSampledImageUpdateAfterBind = dev->has_descriptor_update_after_bind,
+    .descriptorBindingUpdateUnusedWhilePending =
+      dev->has_descriptor_update_after_bind && indexing->descriptorBindingUpdateUnusedWhilePending,
+  };
+  if (dev->has_descriptor_update_after_bind)
+    {
+      VkPhysicalDeviceDescriptorIndexingProperties limits = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES,
+      };
+      VkPhysicalDeviceProperties2 props = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &limits,
+      };
+      vkGetPhysicalDeviceProperties2 (dev->physical_device, &props);
+      dev->max_bindless_sampled_images = limits.maxPerStageDescriptorUpdateAfterBindSampledImages;
+    }
+  return query.pNext;
+}
+
+static uint32_t
+loader_api_version (void)
+{
+  PFN_vkEnumerateInstanceVersion enumerate_version;
+  uint32_t version = VK_API_VERSION_1_0;
+
+  enumerate_version = (PFN_vkEnumerateInstanceVersion)
+    vkGetInstanceProcAddr (VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
+  if (enumerate_version && enumerate_version (&version) != VK_SUCCESS)
+    version = VK_API_VERSION_1_0;
+
+  return version;
 }
 
 static void gpu_trace_init (CoglVkDevice *dev);
@@ -430,13 +629,13 @@ cogl_vk_device_new (int      drm_fd,
                     GError **error)
 {
   CoglVkDevice *dev;
+  uint32_t api_version;
   VkApplicationInfo app_info = {
     .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
     .pApplicationName = "mutter-cogl",
     .applicationVersion = VK_MAKE_VERSION (1, 0, 0),
     .pEngineName = "cogl-vk",
     .engineVersion = VK_MAKE_VERSION (1, 0, 0),
-    .apiVersion = VK_API_VERSION_1_1,
   };
   const char *instance_exts[4];
   uint32_t n_instance_exts = 0;
@@ -444,35 +643,42 @@ cogl_vk_device_new (int      drm_fd,
   g_autofree VkExtensionProperties *inst_props = NULL;
   gboolean have_device_drm_ext = FALSE;
   VkInstanceCreateInfo inst_info;
-  float queue_prio = 1.0f;
-  VkDeviceQueueCreateInfo queue_info;
-  VkDeviceQueueGlobalPriorityCreateInfoEXT queue_priority = {
-    .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT,
-    .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_EXT,
-  };
-  VkPhysicalDeviceTimelineSemaphoreFeatures timeline_feat = {
-    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
-    .timelineSemaphore = VK_TRUE,
-  };
+  float queue_prios[2] = { 1.0f, 1.0f };
+  VkDeviceQueueCreateInfo queue_infos[3];
+  uint32_t n_queue_infos = 0;
+  uint32_t compute_queue_index = 0;
   VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr_feat = {
     .sType =
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES,
     .samplerYcbcrConversion = VK_TRUE,
   };
+  VkDeviceQueueGlobalPriorityCreateInfoEXT queue_priority = {
+    .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_EXT,
+    .globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_EXT,
+  };
   VkPhysicalDeviceFaultFeaturesEXT fault_feat = {
     .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT,
-    .deviceFault = VK_TRUE,
+
   };
   VkDeviceCreateInfo device_info;
   void *feat_chain = NULL;
   VkPhysicalDeviceFeatures supported_features;
   VkPhysicalDeviceFeatures enabled_features;
+  CoglVkFeatures features = { 0 };
   g_autofree const char **dev_ext_names = NULL;
   uint32_t n_dev_exts = 0;
   VkResult res;
 
+  api_version = loader_api_version ();
+  if (api_version > VK_API_VERSION_1_3)
+    api_version = VK_API_VERSION_1_3;
+  if (api_version < VK_API_VERSION_1_1)
+    api_version = VK_API_VERSION_1_1;
+  app_info.apiVersion = api_version;
+
   dev = g_new0 (CoglVkDevice, 1);
   dev->drm_fd = drm_fd;
+  dev->api_version = api_version;
   dev->reset_status = COGL_GRAPHICS_RESET_STATUS_NO_ERROR;
   dev->last_timestamp_begin = -1;
   dev->last_timestamp_end = -1;
@@ -549,29 +755,99 @@ cogl_vk_device_new (int      drm_fd,
       return NULL;
     }
 
-  if (!collect_device_extensions (dev->physical_device, dev,
-                                  &dev_ext_names, &n_dev_exts, error))
-    {
-      vkDestroyInstance (dev->instance, NULL);
-      g_free (dev);
-      return NULL;
-    }
+  {
+    VkPhysicalDeviceProperties props;
+    uint32_t qcount = 0;
+    g_autofree VkQueueFamilyProperties *qprops = NULL;
+    CoglVkQueuePlan qplan;
 
-  memset (&queue_info, 0, sizeof (queue_info));
-  queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-  queue_info.queueFamilyIndex = dev->graphics_queue_family;
-  queue_info.queueCount = 1;
-  queue_info.pQueuePriorities = &queue_prio;
-  if (dev->has_global_priority)
-    queue_info.pNext = &queue_priority;
+    vkGetPhysicalDeviceProperties (dev->physical_device, &props);
+    if (props.apiVersion < dev->api_version)
+      dev->api_version = props.apiVersion;
+    if (dev->api_version < VK_API_VERSION_1_1)
+      dev->api_version = VK_API_VERSION_1_1;
 
-  /* Core features: start from a zeroed enable mask (pEnabledFeatures was
-   * previously NULL → all off). Query support, then enable only what shaders
-   * need — largePoints so gl_PointSize > 1 is honored
-   * (GL_PROGRAM_POINT_SIZE).
+    dev->limits = props.limits;
+    dev->integrated_gpu = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    COGL_NOTE (WINSYS, "Cogl Vulkan physical device: %s (api %u.%u)",
+               props.deviceName,
+               VK_VERSION_MAJOR (dev->api_version),
+               VK_VERSION_MINOR (dev->api_version));
+    if (!collect_device_extensions (dev->physical_device, dev,
+                                    &dev_ext_names, &n_dev_exts, error))
+      {
+        vkDestroyInstance (dev->instance, NULL);
+        g_free (dev);
+        return NULL;
+      }
+
+    dev->timestamp_period = props.limits.timestampPeriod;
+
+    vkGetPhysicalDeviceQueueFamilyProperties (dev->physical_device, &qcount,
+                                              NULL);
+    qprops = g_new0 (VkQueueFamilyProperties, qcount);
+    vkGetPhysicalDeviceQueueFamilyProperties (dev->physical_device, &qcount,
+                                              qprops);
+    if (dev->graphics_queue_family < qcount)
+      {
+        dev->timestamp_valid_bits =
+          qprops[dev->graphics_queue_family].timestampValidBits;
+        dev->graphics_supports_compute =
+          (qprops[dev->graphics_queue_family].queueFlags &
+           VK_QUEUE_COMPUTE_BIT) != 0;
+      }
+
+    plan_queues (qprops, qcount, dev->graphics_queue_family, &qplan);
+    dev->compute_queue_family = qplan.compute_family;
+    dev->has_dedicated_async_compute = qplan.dedicated_compute;
+    dev->transfer_queue_family = qplan.transfer_family;
+    dev->has_dedicated_transfer = qplan.dedicated_transfer;
+
+    memset (queue_infos, 0, sizeof (queue_infos));
+    queue_infos[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    queue_infos[0].queueFamilyIndex = dev->graphics_queue_family;
+    queue_infos[0].queueCount = qplan.graphics_queue_count;
+    queue_infos[0].pQueuePriorities = queue_prios;
+    if (dev->has_global_priority)
+      queue_infos[0].pNext = &queue_priority;
+    n_queue_infos = 1;
+
+    if (qplan.compute_family != VK_QUEUE_FAMILY_IGNORED &&
+        qplan.compute_family != dev->graphics_queue_family)
+      {
+        queue_infos[n_queue_infos].sType =
+          VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        if (dev->has_global_priority)
+          queue_infos[n_queue_infos].pNext = &queue_priority;
+        queue_infos[n_queue_infos].queueFamilyIndex = qplan.compute_family;
+        queue_infos[n_queue_infos].queueCount = 1;
+        queue_infos[n_queue_infos].pQueuePriorities = queue_prios;
+        n_queue_infos++;
+      }
+
+    if (qplan.dedicated_transfer &&
+        qplan.transfer_family != qplan.compute_family)
+      {
+        queue_infos[n_queue_infos].sType =
+          VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        queue_infos[n_queue_infos].queueFamilyIndex = qplan.transfer_family;
+        queue_infos[n_queue_infos].queueCount = 1;
+        queue_infos[n_queue_infos].pQueuePriorities = queue_prios;
+        n_queue_infos++;
+      }
+
+    /* Stash until vkGetDeviceQueue: index 0 on a dedicated family, else 1
+     * when borrowing the second graphics-family queue. */
+    compute_queue_index = qplan.compute_index;
+  }
+
+  /* Core features: start from a zeroed enable mask. Query support, then
+   * enable largePoints plus optional 1.2/1.3 features for bindless / sync2.
    */
   memset (&enabled_features, 0, sizeof (enabled_features));
   vkGetPhysicalDeviceFeatures (dev->physical_device, &supported_features);
+  dev->dual_source_blend = supported_features.dualSrcBlend;
+  enabled_features.dualSrcBlend = supported_features.dualSrcBlend;
   if (supported_features.largePoints)
     {
       enabled_features.largePoints = VK_TRUE;
@@ -588,18 +864,7 @@ cogl_vk_device_new (int      drm_fd,
         }
     }
 
-  memset (&device_info, 0, sizeof (device_info));
-  device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-  device_info.queueCreateInfoCount = 1;
-  device_info.pQueueCreateInfos = &queue_info;
-  device_info.enabledExtensionCount = n_dev_exts;
-  device_info.ppEnabledExtensionNames = dev_ext_names;
-  device_info.pEnabledFeatures = &enabled_features;
-  if (dev->has_timeline_semaphore)
-    {
-      timeline_feat.pNext = feat_chain;
-      feat_chain = &timeline_feat;
-    }
+  feat_chain = select_device_features (dev, &features);
   if (dev->has_sampler_ycbcr)
     {
       ycbcr_feat.pNext = feat_chain;
@@ -607,9 +872,25 @@ cogl_vk_device_new (int      drm_fd,
     }
   if (dev->has_device_fault)
     {
+      VkPhysicalDeviceFeatures2 query = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &fault_feat,
+      };
+
+      vkGetPhysicalDeviceFeatures2 (dev->physical_device, &query);
+      dev->has_device_fault = fault_feat.deviceFault;
+      fault_feat.deviceFaultVendorBinary = VK_FALSE;
       fault_feat.pNext = feat_chain;
       feat_chain = &fault_feat;
     }
+
+  memset (&device_info, 0, sizeof (device_info));
+  device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+  device_info.queueCreateInfoCount = n_queue_infos;
+  device_info.pQueueCreateInfos = queue_infos;
+  device_info.enabledExtensionCount = n_dev_exts;
+  device_info.ppEnabledExtensionNames = dev_ext_names;
+  device_info.pEnabledFeatures = &enabled_features;
   device_info.pNext = feat_chain;
 
   res = vkCreateDevice (dev->physical_device, &device_info, NULL, &dev->device);
@@ -617,7 +898,9 @@ cogl_vk_device_new (int      drm_fd,
   if (dev->has_global_priority &&
       (res == VK_ERROR_NOT_PERMITTED_EXT || res == VK_ERROR_INITIALIZATION_FAILED))
     {
-      queue_info.pNext = NULL;
+      COGL_NOTE (WINSYS, "High queue priority unavailable (%d), retrying at default priority", res);
+      for (uint32_t i = 0; i < n_queue_infos; i++)
+        queue_infos[i].pNext = NULL;
       dev->has_global_priority = FALSE;
       res = vkCreateDevice (dev->physical_device, &device_info, NULL, &dev->device);
     }
@@ -634,26 +917,20 @@ cogl_vk_device_new (int      drm_fd,
 
   vkGetDeviceQueue (dev->device, dev->graphics_queue_family, 0,
                     &dev->graphics_queue);
+  if (dev->compute_queue_family != VK_QUEUE_FAMILY_IGNORED)
+    vkGetDeviceQueue (dev->device, dev->compute_queue_family,
+                      compute_queue_index, &dev->compute_queue);
 
-  {
-    VkPhysicalDeviceProperties props;
-    uint32_t qcount = 0;
-    g_autofree VkQueueFamilyProperties *qprops = NULL;
-
-    vkGetPhysicalDeviceProperties (dev->physical_device, &props);
-    dev->limits = props.limits;
-    COGL_NOTE (WINSYS, "Cogl Vulkan physical device: %s", props.deviceName);
-    dev->timestamp_period = props.limits.timestampPeriod;
-
-    vkGetPhysicalDeviceQueueFamilyProperties (dev->physical_device, &qcount,
-                                              NULL);
-    qprops = g_new0 (VkQueueFamilyProperties, qcount);
-    vkGetPhysicalDeviceQueueFamilyProperties (dev->physical_device, &qcount,
-                                              qprops);
-    if (dev->graphics_queue_family < qcount)
-      dev->timestamp_valid_bits =
-        qprops[dev->graphics_queue_family].timestampValidBits;
-  }
+  if (dev->has_dedicated_transfer)
+    {
+      vkGetDeviceQueue (dev->device, dev->transfer_queue_family, 0,
+                        &dev->transfer_queue);
+    }
+  else
+    {
+      dev->transfer_queue = dev->graphics_queue;
+      dev->transfer_queue_family = dev->graphics_queue_family;
+    }
 
   if (dev->timestamp_period > 0.0f && dev->timestamp_valid_bits > 0)
     {
@@ -728,15 +1005,9 @@ cogl_vk_device_new (int      drm_fd,
                                                       "vkImportSemaphoreFdKHR");
   dev->vkGetFenceFdKHR =
     (PFN_vkGetFenceFdKHR) vkGetDeviceProcAddr (dev->device, "vkGetFenceFdKHR");
-  dev->vkGetSemaphoreCounterValue =
-    (PFN_vkGetSemaphoreCounterValue)
-    vkGetDeviceProcAddr (dev->device, "vkGetSemaphoreCounterValue");
-  if (!dev->vkGetSemaphoreCounterValue)
-    {
-      dev->vkGetSemaphoreCounterValue =
-        (PFN_vkGetSemaphoreCounterValue)
-        vkGetDeviceProcAddr (dev->device, "vkGetSemaphoreCounterValueKHR");
-    }
+  dev->vkGetSemaphoreCounterValue = (PFN_vkGetSemaphoreCounterValue)
+    vkGetDeviceProcAddr (dev->device, dev->api_version >= VK_API_VERSION_1_2 ?
+                         "vkGetSemaphoreCounterValue" : "vkGetSemaphoreCounterValueKHR");
   if (dev->has_device_fault)
     {
       dev->vkGetDeviceFaultInfoEXT =
@@ -761,6 +1032,38 @@ cogl_vk_device_new (int      drm_fd,
         dev->has_push_descriptor = FALSE;
     }
 
+  if (dev->has_synchronization2)
+    {
+      dev->vkCmdPipelineBarrier2 = (PFN_vkCmdPipelineBarrier2)
+        vkGetDeviceProcAddr (dev->device, dev->api_version >= VK_API_VERSION_1_3 ?
+                             "vkCmdPipelineBarrier2" : "vkCmdPipelineBarrier2KHR");
+      dev->vkQueueSubmit2 = (PFN_vkQueueSubmit2)
+        vkGetDeviceProcAddr (dev->device, dev->api_version >= VK_API_VERSION_1_3 ?
+                             "vkQueueSubmit2" : "vkQueueSubmit2KHR");
+      if (!dev->vkCmdPipelineBarrier2 || !dev->vkQueueSubmit2)
+        {
+          dev->has_synchronization2 = FALSE;
+          dev->vkCmdPipelineBarrier2 = NULL;
+          dev->vkQueueSubmit2 = NULL;
+        }
+    }
+
+  if (dev->has_dynamic_rendering)
+    {
+      dev->vkCmdBeginRendering = (PFN_vkCmdBeginRendering)
+        vkGetDeviceProcAddr (dev->device, dev->api_version >= VK_API_VERSION_1_3 ?
+                             "vkCmdBeginRendering" : "vkCmdBeginRenderingKHR");
+      dev->vkCmdEndRendering = (PFN_vkCmdEndRendering)
+        vkGetDeviceProcAddr (dev->device, dev->api_version >= VK_API_VERSION_1_3 ?
+                             "vkCmdEndRendering" : "vkCmdEndRenderingKHR");
+      if (!dev->vkCmdBeginRendering || !dev->vkCmdEndRendering)
+        {
+          dev->has_dynamic_rendering = FALSE;
+          dev->vkCmdBeginRendering = NULL;
+          dev->vkCmdEndRendering = NULL;
+        }
+    }
+
   /* Keep available fence tickets separate from incomplete submissions. */
   dev->fence_free = g_ptr_array_new_with_free_func (
     (GDestroyNotify) cogl_vk_fence_ticket_free);
@@ -768,9 +1071,15 @@ cogl_vk_device_new (int      drm_fd,
     (GDestroyNotify) cogl_vk_fence_ticket_free);
 
   COGL_NOTE (WINSYS,
-             "Cogl Vulkan device ready (queue family %u, dmabuf=%d modifiers=%d "
-             "timeline=%d foreign=%d ycbcr=%d timestamp=%d fault=%d high-priority=%d)",
+             "Cogl Vulkan device ready (gfx queue %u, compute %u%s, "
+             "transfer %u%s, dmabuf=%d modifiers=%d timeline=%d foreign=%d "
+             "ycbcr=%d timestamp=%d fault=%d high-priority=%d "
+             "indexing=%d sync2=%d dynamic=%d)",
              dev->graphics_queue_family,
+             dev->compute_queue_family,
+             dev->has_dedicated_async_compute ? " dedicated" : "",
+             dev->transfer_queue_family,
+             dev->has_dedicated_transfer ? " dedicated" : "",
              dev->has_dma_buf,
              dev->has_drm_modifiers,
              dev->has_timeline_semaphore,
@@ -778,7 +1087,10 @@ cogl_vk_device_new (int      drm_fd,
              dev->has_sampler_ycbcr,
              dev->has_timestamp_query,
              dev->has_device_fault,
-             dev->has_global_priority);
+             dev->has_global_priority,
+             dev->has_descriptor_indexing,
+             dev->has_synchronization2,
+             dev->has_dynamic_rendering);
 
   return dev;
 }
@@ -810,11 +1122,21 @@ cogl_vk_device_free (CoglVkDevice *device)
   cogl_vk_image_pool_clear (device);
   cogl_vk_vbo_device_clear (device);
   reap_oneshots (device, TRUE);
+  for (size_t i = 0; i < G_N_ELEMENTS (device->upload_slots); i++)
+    {
+      CoglVkUploadSlot *slot = &device->upload_slots[i];
+      if (slot->buffer)
+        vkDestroyBuffer (device->device, slot->buffer, NULL);
+      if (slot->memory)
+        vkFreeMemory (device->device, slot->memory, NULL);
+    }
   g_clear_pointer (&device->oneshot_pending, g_ptr_array_unref);
   g_clear_pointer (&device->fence_inflight, g_ptr_array_unref);
   g_clear_pointer (&device->fence_free, g_ptr_array_unref);
 
   g_clear_pointer (&device->gpu_trace, fclose);
+  if (device->tile_renderer)
+    device->tile_renderer_destroy (device->tile_renderer);
   pipeline_cache_save (device);
   if (device->timestamp_pool != VK_NULL_HANDLE)
     vkDestroyQueryPool (device->device, device->timestamp_pool, NULL);
@@ -876,6 +1198,8 @@ reap_oneshots (CoglVkDevice *device,
             }
         }
 
+      if (pending->upload_slot)
+        pending->upload_slot->busy = FALSE;
       vkDestroyFence (device->device, pending->fence, NULL);
       vkFreeCommandBuffers (device->device, pending->pool, 1,
                             &pending->command_buffer);
@@ -908,6 +1232,8 @@ cogl_vk_device_note_vk_result (CoglVkDevice *device,
     return;
 
   device->device_lost = TRUE;
+  if (device->owner && device->owner->recovery_resources)
+    cogl_vk_recovery_queue (device->owner);
   /* Report device loss through the Cogl graphics reset status. */
   device->reset_status = COGL_GRAPHICS_RESET_STATUS_PURGED_CONTEXT_RESET;
 

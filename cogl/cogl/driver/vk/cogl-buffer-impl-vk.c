@@ -18,6 +18,7 @@
  */
 
 #include "config.h"
+#include "cogl/driver/vk/cogl-vk-recovery-private.h"
 
 #include "cogl/driver/vk/cogl-buffer-impl-vk-private.h"
 #include "cogl/driver/vk/cogl-driver-vk-private.h"
@@ -40,6 +41,8 @@ struct _CoglBufferImplVk
 {
   CoglBufferImpl parent_instance;
 
+  uint8_t *saved_bytes;
+  gboolean retain_uploads;
   VkBuffer buffer;
   VkDeviceMemory memory;
   gboolean device_local;
@@ -518,16 +521,19 @@ static void
 cogl_buffer_impl_vk_create (CoglBufferImpl *impl,
                             CoglBuffer     *buffer)
 {
-  (void) impl;
-  (void) buffer;
+  CoglDriverVk *driver = peek_driver_vk (buffer);
+  if (driver && driver->recovery_resources)
+    {
+      COGL_BUFFER_IMPL_VK (impl)->retain_uploads = TRUE;
+      cogl_vk_recovery_track (driver, G_OBJECT (buffer));
+    }
   /* Lazily allocate on first map/set_data (GL recreate_store pattern). */
 }
 
-static void
-cogl_buffer_impl_vk_destroy (CoglBufferImpl *impl,
-                             CoglBuffer     *buffer)
+void
+cogl_buffer_vk_release_store (CoglBuffer *buffer)
 {
-  CoglBufferImplVk *vk_impl = COGL_BUFFER_IMPL_VK (impl);
+  CoglBufferImplVk *vk_impl = COGL_BUFFER_IMPL_VK (buffer->impl);
   CoglVkDevice *device = peek_device (buffer);
 
   if (vk_impl->mapped)
@@ -552,6 +558,27 @@ cogl_buffer_impl_vk_destroy (CoglBufferImpl *impl,
   vk_impl->gpu_read = FALSE;
   vk_impl->content_generation++;
   buffer->store_created = FALSE;
+}
+
+static void
+cogl_buffer_impl_vk_destroy (CoglBufferImpl *impl, CoglBuffer *buffer)
+{
+  CoglBufferImplVk *vk_impl = COGL_BUFFER_IMPL_VK (impl);
+  cogl_buffer_vk_release_store (buffer);
+  g_clear_pointer (&vk_impl->saved_bytes, g_free);
+}
+
+/* Keep only the latest bytes per range. Mapped pointers cease to be valid
+ * on device loss, so recovery is deferred while a caller owns a mapping. */
+static void
+remember_write (CoglBufferImplVk *impl, CoglBuffer *buffer, size_t offset,
+                size_t size, const void *data)
+{
+  if (!impl->retain_uploads)
+    return;
+  if (!impl->saved_bytes)
+    impl->saved_bytes = g_malloc0 (buffer->size);
+  memcpy (impl->saved_bytes + offset, data, size);
 }
 
 /* A queued read must retain the storage it recorded. Host-coherent writes
@@ -714,6 +741,9 @@ cogl_buffer_impl_vk_unmap (CoglBufferImpl *impl,
   if (!vk_impl->mapped)
     return;
 
+  if (access & COGL_BUFFER_ACCESS_WRITE)
+    remember_write (vk_impl, buffer, offset, size, vk_impl->mapped);
+
   if (device)
     {
       if (vk_impl->device_local)
@@ -789,12 +819,28 @@ cogl_buffer_impl_vk_set_data (CoglBufferImpl  *impl,
     }
 
   memcpy (mapped, data, size);
+  remember_write (vk_impl, buffer, offset, size, data);
   vk_impl->content_generation++;
   vkUnmapMemory (device->device, vk_impl->staging_memory);
 
   return copy_buffers_oneshot (buffer,
                                vk_impl->staging, vk_impl->buffer,
                                offset, size, TRUE, error);
+}
+
+gboolean
+cogl_buffer_vk_restore_store (CoglBuffer *buffer, GError **error)
+{
+  CoglBufferImplVk *impl = COGL_BUFFER_IMPL_VK (buffer->impl);
+  gboolean result;
+
+  if (!impl->saved_bytes)
+    return TRUE;
+  impl->retain_uploads = FALSE;
+  result = cogl_buffer_impl_vk_set_data (buffer->impl, buffer, 0, impl->saved_bytes,
+                                         buffer->size, error);
+  impl->retain_uploads = TRUE;
+  return result;
 }
 
 static void

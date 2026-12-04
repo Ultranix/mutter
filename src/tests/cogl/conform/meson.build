@@ -82,6 +82,8 @@ if have_vulkan
     ['test-descriptor-pools', []],
     ['test-attribute-limits', []],
     ['test-vk-low-level', []],
+    ['test-vk-device-recovery', []],
+    ['test-vk-tile-composite', []],
   ]
 endif
 
@@ -101,15 +103,19 @@ foreach cogl_test: cogl_tests
       have_vulkan ? vulkan_dep : [],
       egl_dep,
     ],
+    link_with: test_case == 'test-vk-device-recovery' ? tile_libraries : [],
     install_rpath: pkglibdir,
   )
 
   variants = cogl_test_variants
-  if test_case in ['test-descriptor-pools', 'test-vk-low-level', 'test-attribute-limits']
+  if test_case in ['test-descriptor-pools', 'test-vk-low-level', 'test-vk-tile-composite', 'test-vk-device-recovery', 'test-attribute-limits']
     variants = ['vulkan']
   endif
   foreach variant: variants
     variant_test_env = test_env
+    if test_case in ['test-vk-device-recovery', 'test-vk-tile-composite']
+      variant_test_env.set('MUTTER_TILE_VK', '1')
+    endif
     variant_test_env.set('COGL_DRIVER', variant)
     variant_test_env.set('COGL_DEBUG', 'winsys')
 

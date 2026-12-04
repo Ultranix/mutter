@@ -1,0 +1,65 @@
+#version 450
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+struct Layer {
+  vec4 rect;
+  vec4 uv;
+  uint color;
+  uint sampler_index;
+  uint replace_dst;
+  uint pad1;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer TileList { uvec4 tiles[]; };
+layout(set = 0, binding = 1, std430) readonly buffer LayerList { Layer layers[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Indices { uint indices[]; };
+layout(set = 0, binding = 3) uniform sampler2D sources[];
+layout(set = 0, binding = 4, rgba8) uniform image2D target_img;
+
+layout(push_constant) uniform Target {
+  uint width;
+  uint height;
+} target;
+
+void main()
+{
+  uvec4 tile = tiles[gl_WorkGroupID.z];
+  ivec2 origin = ivec2(tile.x & 65535u, tile.x >> 16u) * 32;
+  ivec2 pixel = origin + ivec2(gl_WorkGroupID.xy) * 16 + ivec2(gl_LocalInvocationID.xy);
+  if (pixel.x >= int(target.width) || pixel.y >= int(target.height))
+    return;
+
+  vec2 frag_coord = vec2(pixel) + 0.5;
+  vec4 accum = vec4(0.0);
+  float remaining = 1.0;
+
+  for (uint i = 0u; i < tile.z; i++) {
+    Layer layer = layers[indices[tile.y + i]];
+    vec2 f = (frag_coord - layer.rect.xy) / layer.rect.zw;
+    if (any(lessThan(f, vec2(0.0))) || any(greaterThanEqual(f, vec2(1.0))))
+      continue;
+    vec4 src = unpackUnorm4x8(layer.color);
+    if (layer.sampler_index != 0xffffffffu) {
+      vec2 span = layer.uv.zw - layer.uv.xy;
+      src *= textureLod(sources[nonuniformEXT(layer.sampler_index)],
+                        layer.uv.xy + f * span, 0.0);
+    }
+    accum += remaining * src;
+    remaining *= layer.replace_dst != 0u ? 0.0 : (1.0 - src.a);
+    if (remaining <= 0.001) {
+      remaining = 0.0;
+      break;
+    }
+  }
+
+  if (remaining == 1.0 && all(equal(accum, vec4(0.0))))
+    return;
+
+  if (remaining > 0.0) {
+    vec4 dst = imageLoad(target_img, pixel);
+    accum += remaining * dst;
+  }
+  imageStore(target_img, pixel, accum);
+}

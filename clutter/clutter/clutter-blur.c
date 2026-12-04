@@ -16,6 +16,9 @@
  */
 
 #include "config.h"
+#ifdef HAVE_VULKAN
+#include "cogl/driver/vk/cogl-vk-interop-private.h"
+#endif
 
 #include "clutter/clutter-blur-private.h"
 
@@ -245,6 +248,11 @@ create_fbo (ClutterBlur *blur,
   if (!pass->texture)
     return FALSE;
 
+#ifdef HAVE_VULKAN
+  if (pass == &blur->pass[HORIZONTAL] &&
+      (blur->sigma / blur->downscale_factor) <= 8.f / 3.f)
+    cogl_vk_texture_hint_blur_target (pass->texture);
+#endif
   pass->framebuffer =
     COGL_FRAMEBUFFER (cogl_offscreen_new_with_texture (pass->texture));
   if (!pass->framebuffer)
@@ -394,6 +402,15 @@ clutter_blur_apply (ClutterBlur *blur)
   if (G_APPROX_VALUE (blur->sigma, 0.0, FLT_EPSILON))
     return;
 
+#ifdef HAVE_VULKAN
+  {
+    float effective_sigma = blur->sigma / blur->downscale_factor;
+    if (effective_sigma <= 8.f / 3.f &&
+        cogl_vk_try_blur (blur->source_texture, blur->pass[HORIZONTAL].texture,
+                          effective_sigma))
+      return;
+  }
+#endif
   apply_blur_pass (&blur->pass[VERTICAL]);
   apply_blur_pass (&blur->pass[HORIZONTAL]);
 }

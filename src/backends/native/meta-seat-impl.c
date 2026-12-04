@@ -36,6 +36,9 @@
 #include "backends/meta-cursor-tracker-private.h"
 #include "backends/meta-fd-source.h"
 #include "backends/meta-keymap-description-private.h"
+#ifdef HAVE_VULKAN
+#include "backends/meta-tile-vk.h"
+#endif
 #include "backends/native/meta-backend-native-private.h"
 #include "backends/native/meta-barrier-native.h"
 #include "backends/native/meta-device-pool.h"
@@ -928,6 +931,11 @@ meta_seat_impl_notify_relative_motion_in_impl (MetaSeatImpl       *seat_impl,
 
   dx_constrained = new_coords.x - coords.x;
   dy_constrained = new_coords.y - coords.y;
+
+#ifdef HAVE_VULKAN
+  if (dx_constrained != 0.0f || dy_constrained != 0.0f)
+    meta_tile_vk_input_add_delta (dx_constrained, dy_constrained);
+#endif
 
   update_device_coords_in_impl (seat_impl, input_device, new_coords);
 

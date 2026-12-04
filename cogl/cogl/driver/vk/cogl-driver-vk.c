@@ -25,6 +25,7 @@
 #include "config.h"
 
 #include "cogl/driver/vk/cogl-driver-vk-private.h"
+#include "cogl/driver/vk/cogl-vk-recovery-private.h"
 
 #include "cogl/cogl-render-device.h"
 #include "cogl/driver/vk/cogl-buffer-impl-vk-private.h"
@@ -54,6 +55,7 @@
 #include "cogl/driver/vk/cogl-image-vk-private.h"
 
 #include <string.h>
+#include <glib-unix.h>
 
 #ifndef GL_MIN
 #define GL_MIN 0x8007
@@ -156,6 +158,12 @@ wait_for_completion:
       g_error ("Cogl Vulkan: no queue to complete presentation");
     res = vkQueueWaitIdle (driver->vk_device->graphics_queue);
     cogl_vk_device_note_vk_result (driver->vk_device, res);
+    if (res == VK_ERROR_DEVICE_LOST && driver->recovery_resources)
+      {
+        driver->submission_failed = TRUE;
+        g_clear_fd (&driver->latest_sync_fd, NULL);
+        return;
+      }
     if (res != VK_SUCCESS)
       g_error ("Cogl Vulkan: presentation wait failed (%d)", (int) res);
     driver->current_pass->fence->signaled_cached = TRUE;
@@ -280,7 +288,9 @@ cogl_driver_vk_get_latest_sync_fd (CoglDriverVk *driver)
             g_error ("Cogl Vulkan: no queue after sync fd duplication failure");
           res = vkQueueWaitIdle (driver->vk_device->graphics_queue);
           cogl_vk_device_note_vk_result (driver->vk_device, res);
-          if (res != VK_SUCCESS)
+          if (res == VK_ERROR_DEVICE_LOST && driver->recovery_resources)
+            driver->submission_failed = TRUE;
+          else if (res != VK_SUCCESS)
             g_error ("Cogl Vulkan: sync fd duplication fallback failed (%d)",
                      (int) res);
         }
@@ -506,6 +516,7 @@ cogl_driver_vk_create_framebuffer_driver (CoglDriver                         *dr
                             NULL);
   cogl_framebuffer_vk_apply_driver_config (COGL_FRAMEBUFFER_DRIVER_VK (fb_driver),
                                            driver_config);
+  cogl_vk_recovery_track (COGL_DRIVER_VK (driver), G_OBJECT (fb_driver));
   return fb_driver;
 }
 
@@ -1360,6 +1371,8 @@ cogl_driver_vk_dispose (GObject *object)
 {
   CoglDriverVk *driver_vk = COGL_DRIVER_VK (object);
 
+  g_clear_handle_id (&driver_vk->recovery_source, g_source_remove);
+  g_clear_pointer (&driver_vk->recovery_resources, g_hash_table_unref);
   g_clear_pointer (&driver_vk->current_pass, cogl_vk_pass_free);
   if (driver_vk->vk_device)
     vkDeviceWaitIdle (driver_vk->vk_device->device);
@@ -1409,6 +1422,10 @@ cogl_driver_vk_class_init (CoglDriverVkClass *klass)
   CoglDriverClass *driver_klass = COGL_DRIVER_CLASS (klass);
 
   object_klass->dispose = cogl_driver_vk_dispose;
+  g_signal_new ("vk-device-resetting", G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST,
+                0, NULL, NULL, NULL, G_TYPE_NONE, 0);
+  g_signal_new ("vk-device-restored", G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST,
+                0, NULL, NULL, NULL, G_TYPE_NONE, 0);
 
   driver_klass->consume_frame_error = cogl_driver_vk_consume_frame_error;
   driver_klass->get_vendor = cogl_driver_vk_get_vendor;
@@ -1433,6 +1450,8 @@ cogl_driver_vk_class_init (CoglDriverVkClass *klass)
 static void
 cogl_driver_vk_init (CoglDriverVk *driver)
 {
+  if (g_strcmp0 (g_getenv ("MUTTER_TILE_VK"), "1") == 0)
+    driver->recovery_resources = g_hash_table_new (NULL, NULL);
   driver->vk_device = NULL;
   driver->current_pass = NULL;
   driver->latest_sync_fd = -1;

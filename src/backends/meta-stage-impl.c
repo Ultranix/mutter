@@ -43,12 +43,19 @@
 #include "core/util-private.h"
 #include "meta/meta-backend.h"
 
+#ifdef HAVE_VULKAN
+#include "backends/meta-tile-vk.h"
+#endif
+
 #define MAX_STACK_RECTS 256
 
 typedef struct _MetaStageImplPrivate
 {
   MetaBackend *backend;
   int64_t global_frame_counter;
+#ifdef HAVE_VULKAN
+  gboolean tile_vk_enabled;
+#endif
 } MetaStageImplPrivate;
 
 G_DEFINE_TYPE_WITH_PRIVATE (MetaStageImpl, meta_stage_impl, CLUTTER_TYPE_STAGE_WINDOW)
@@ -673,6 +680,20 @@ meta_stage_impl_redraw_view_primary (MetaStageImpl    *stage_impl,
                                                    });
     }
 
+#ifdef HAVE_VULKAN
+  MetaStageImplPrivate *priv = meta_stage_impl_get_instance_private (stage_impl);
+  if (priv->tile_vk_enabled)
+    {
+      g_autoptr (MtkRegion) output_damage = NULL;
+
+      if (fb != onscreen)
+        output_damage = transform_swap_region_to_onscreen (stage_view, fb_clip_region);
+      meta_tile_vk_publish_view (meta_backend_get_stage (priv->backend),
+                                 stage_view, frame->frame_count,
+                                 output_damage ? output_damage : fb_clip_region);
+    }
+#endif
+
   if (G_UNLIKELY (paint_debug_flags & CLUTTER_DEBUG_PAINT_DAMAGE_REGION))
     {
       g_autoptr (MtkRegion) debug_redraw_clip = NULL;
@@ -805,25 +826,69 @@ meta_stage_impl_redraw_view (ClutterStageWindow *stage_window,
   MetaStageImpl *stage_impl = META_STAGE_IMPL (stage_window);
   g_autoptr (CoglScanout) scanout = NULL;
 
+
   scanout = clutter_stage_view_take_scanout (stage_view);
   if (scanout)
     {
-      g_autoptr (GError) error = NULL;
+      gboolean try_scanout = TRUE;
 
-      if (meta_stage_impl_scanout_view (stage_impl,
-                                        stage_view,
-                                        scanout,
-                                        frame,
-                                        &error))
+      /* Overlay planes only replace compositing when every damaged region
+       * falls inside the client. Primary (fullscreen) scanout keeps the
+       * previous unconditional behavior. */
+      if (cogl_scanout_get_plane_id (scanout) != 0)
         {
-          clutter_stage_view_accumulate_redraw_clip (stage_view);
-          return;
+          const MtkRegion *redraw_clip;
+          MtkRectangle redraw_clip_rect;
+          MtkRectangle scanout_rect;
+          MtkRectangle view_rect;
+          float view_scale;
+          MtkRectangle redraw_in_fb;
+
+          redraw_clip = clutter_stage_view_peek_redraw_clip (stage_view);
+          if (redraw_clip)
+            redraw_clip_rect = mtk_region_get_extents (redraw_clip);
+          else
+            clutter_stage_view_get_layout (stage_view, &redraw_clip_rect);
+
+          clutter_stage_view_get_layout (stage_view, &view_rect);
+          view_scale = clutter_stage_view_get_scale (stage_view);
+          redraw_in_fb = (MtkRectangle) {
+            .x = (int) roundf ((redraw_clip_rect.x - view_rect.x) * view_scale),
+            .y = (int) roundf ((redraw_clip_rect.y - view_rect.y) * view_scale),
+            .width = (int) roundf (redraw_clip_rect.width * view_scale),
+            .height = (int) roundf (redraw_clip_rect.height * view_scale),
+          };
+
+          cogl_scanout_get_dst_rect (scanout, &scanout_rect);
+          try_scanout = mtk_rectangle_contains_rect (&scanout_rect,
+                                                     &redraw_in_fb);
+          if (!try_scanout)
+            {
+              meta_topic (META_DEBUG_RENDER,
+                          "Skipping overlay scanout: redraw clip exceeds "
+                          "scanout area");
+            }
         }
 
-      if (!g_error_matches (error,
-                            COGL_SCANOUT_ERROR,
-                            COGL_SCANOUT_ERROR_INHIBITED))
-        g_warning ("Failed to scan out client buffer: %s", error->message);
+      if (try_scanout)
+        {
+          g_autoptr (GError) error = NULL;
+
+          if (meta_stage_impl_scanout_view (stage_impl,
+                                            stage_view,
+                                            scanout,
+                                            frame,
+                                            &error))
+            {
+              clutter_stage_view_accumulate_redraw_clip (stage_view);
+              return;
+            }
+
+          if (!g_error_matches (error,
+                                COGL_SCANOUT_ERROR,
+                                COGL_SCANOUT_ERROR_INHIBITED))
+            g_warning ("Failed to scan out client buffer: %s", error->message);
+        }
     }
 
   meta_stage_impl_redraw_view_primary (stage_impl, stage_view, frame);
@@ -906,6 +971,10 @@ meta_stage_impl_class_init (MetaStageImplClass *klass)
 static void
 meta_stage_impl_init (MetaStageImpl *stage)
 {
+#ifdef HAVE_VULKAN
+  MetaStageImplPrivate *priv = meta_stage_impl_get_instance_private (stage);
+  priv->tile_vk_enabled = g_strcmp0 (g_getenv ("MUTTER_TILE_VK"), "1") == 0;
+#endif
 }
 
 MetaBackend *

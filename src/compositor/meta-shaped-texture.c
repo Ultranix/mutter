@@ -465,6 +465,29 @@ attach_color_transform (ClutterColorState               *color_state,
                                                  target_color_state, flags);
 }
 
+/* Simple premultiplied RGBA sampling is exactly the fixed-function
+ * texture times paint opacity. Avoid a second, unbound mask layer for
+ * this case. Other transforms still attach their complete color pipeline. */
+static CoglPipeline *
+copy_surface_pipeline (MetaShapedTexture *stex,
+                       ClutterPaintContext *paint_context,
+                       MetaMultiTexture *tex)
+{
+  ClutterStageView *view = clutter_paint_context_get_stage_view (paint_context);
+  if (view && clutter_stage_view_uses_tile_rendering (view) &&
+      meta_multi_texture_is_simple (tex) && stex->texture == tex &&
+      (stex->coeffs == META_MULTI_TEXTURE_COEFFICIENTS_NONE ||
+       stex->coeffs == META_MULTI_TEXTURE_COEFFICIENTS_IDENTITY_FULL) &&
+      (stex->premult == META_MULTI_TEXTURE_ALPHA_MODE_NONE ||
+       stex->premult == META_MULTI_TEXTURE_ALPHA_MODE_PREMULT_ELECTRICAL))
+    {
+      CoglPipeline *pipeline = cogl_pipeline_copy (get_base_pipeline (stex, paint_context));
+      cogl_pipeline_remove_layer (pipeline, 1);
+      return pipeline;
+    }
+  return cogl_pipeline_copy (get_combined_pipeline (stex, paint_context));
+}
+
 static CoglPipeline *
 get_unmasked_pipeline (MetaShapedTexture   *stex,
                        ClutterPaintContext *paint_context,
@@ -480,7 +503,7 @@ get_unmasked_pipeline (MetaShapedTexture   *stex,
 
   if (stex->texture == tex)
     {
-      pipeline = cogl_pipeline_copy (get_combined_pipeline (stex, paint_context));
+      pipeline = copy_surface_pipeline (stex, paint_context, tex);
       attach_color_transform (color_state, target_color_state, pipeline, 0);
       return pipeline;
     }
@@ -542,7 +565,7 @@ get_unblended_pipeline (MetaShapedTexture   *stex,
 
   if (stex->texture == tex)
     {
-      pipeline = cogl_pipeline_copy (get_combined_pipeline (stex, paint_context));
+      pipeline = copy_surface_pipeline (stex, paint_context, tex);
       cogl_pipeline_set_layer_combine (pipeline, 0,
                                        "RGBA = REPLACE (TEXTURE)",
                                        NULL);

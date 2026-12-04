@@ -136,6 +136,10 @@ struct _MetaOnscreenNative
   ClutterFrame *posted_frame;
   ClutterFrame *next_frame;
 
+  /* Non-zero while a client buffer is on a DRM overlay plane. Cleared by
+   * unassigning that plane when the next frame goes back to primary-only. */
+  uint32_t active_overlay_plane_id;
+
   struct {
     struct gbm_surface *surface;
     EGLSurface egl_surface;
@@ -668,18 +672,29 @@ apply_color_range (MetaKmsPlaneAssignment *kms_plane_assignment,
                                          META_KMS_PLANE_YCBCR_COLOR_RANGE_LIMITED);
 }
 
+static gboolean
+overlay_scanout_enabled (void)
+{
+  static int enabled = -1;
+
+  if (enabled < 0)
+    enabled = g_strcmp0 (g_getenv ("MUTTER_OVERLAY_SCANOUT"), "0") != 0;
+
+  return enabled;
+}
+
 static MetaKmsPlaneAssignment *
-assign_primary_plane (MetaCrtcKms            *crtc_kms,
-                      MetaDrmBuffer          *buffer,
-                      MetaKmsUpdate          *kms_update,
-                      MetaKmsAssignPlaneFlag  flags,
-                      const graphene_rect_t  *src_rect,
-                      const MtkRectangle     *dst_rect)
+assign_plane (MetaCrtcKms            *crtc_kms,
+              MetaKmsPlane           *kms_plane,
+              MetaDrmBuffer          *buffer,
+              MetaKmsUpdate          *kms_update,
+              MetaKmsAssignPlaneFlag  flags,
+              const graphene_rect_t  *src_rect,
+              const MtkRectangle     *dst_rect)
 {
   MetaCrtc *crtc = META_CRTC (crtc_kms);
   MetaFixed16Rectangle src_rect_fixed16;
   MetaKmsCrtc *kms_crtc;
-  MetaKmsPlane *primary_kms_plane;
   MetaKmsPlaneAssignment *plane_assignment;
 
   src_rect_fixed16 = (MetaFixed16Rectangle) {
@@ -690,27 +705,62 @@ assign_primary_plane (MetaCrtcKms            *crtc_kms,
   };
 
   meta_topic (META_DEBUG_KMS,
-              "Assigning buffer to primary plane update on CRTC "
+              "Assigning buffer to %s plane %u on CRTC "
               "(%" G_GUINT64_FORMAT ") with src rect %f,%f %fx%f "
               "and dst rect %d,%d %dx%d",
+              meta_kms_plane_type_to_string (meta_kms_plane_get_plane_type (kms_plane)),
+              meta_kms_plane_get_id (kms_plane),
               meta_crtc_get_id (crtc), src_rect->origin.x, src_rect->origin.y,
               src_rect->size.width, src_rect->size.height,
               dst_rect->x, dst_rect->y, dst_rect->width, dst_rect->height);
 
   kms_crtc = meta_crtc_kms_get_kms_crtc (crtc_kms);
-  primary_kms_plane = meta_crtc_kms_get_assigned_primary_plane (crtc_kms);
   plane_assignment = meta_kms_update_assign_plane (kms_update,
                                                    kms_crtc,
-                                                   primary_kms_plane,
+                                                   kms_plane,
                                                    buffer,
                                                    src_rect_fixed16,
                                                    *dst_rect,
                                                    flags);
-  apply_transform (crtc_kms, plane_assignment, primary_kms_plane);
-  apply_color_encoding (plane_assignment, primary_kms_plane);
-  apply_color_range (plane_assignment, primary_kms_plane);
+  apply_transform (crtc_kms, plane_assignment, kms_plane);
+  apply_color_encoding (plane_assignment, kms_plane);
+  apply_color_range (plane_assignment, kms_plane);
 
   return plane_assignment;
+}
+
+static MetaKmsPlaneAssignment *
+assign_primary_plane (MetaCrtcKms            *crtc_kms,
+                      MetaDrmBuffer          *buffer,
+                      MetaKmsUpdate          *kms_update,
+                      MetaKmsAssignPlaneFlag  flags,
+                      const graphene_rect_t  *src_rect,
+                      const MtkRectangle     *dst_rect)
+{
+  MetaKmsPlane *primary_kms_plane =
+    meta_crtc_kms_get_assigned_primary_plane (crtc_kms);
+
+  return assign_plane (crtc_kms, primary_kms_plane, buffer, kms_update,
+                       flags, src_rect, dst_rect);
+}
+
+static MetaKmsPlane *
+find_plane_by_id (MetaCrtcKms *crtc_kms,
+                  uint32_t     plane_id)
+{
+  MetaKmsCrtc *kms_crtc = meta_crtc_kms_get_kms_crtc (crtc_kms);
+  MetaKmsDevice *kms_device = meta_kms_crtc_get_device (kms_crtc);
+  GList *l;
+
+  for (l = meta_kms_device_get_planes (kms_device); l; l = l->next)
+    {
+      MetaKmsPlane *plane = l->data;
+
+      if (meta_kms_plane_get_id (plane) == plane_id)
+        return plane;
+    }
+
+  return NULL;
 }
 
 static gboolean
@@ -761,8 +811,54 @@ meta_onscreen_native_flip_crtc (CoglOnscreen           *onscreen,
 
       if (scanout)
         {
+          uint32_t plane_id;
+
           cogl_scanout_get_src_rect (scanout, &src_rect);
           cogl_scanout_get_dst_rect (scanout, &dst_rect);
+          plane_id = cogl_scanout_get_plane_id (scanout);
+
+          if (plane_id != 0)
+            {
+              MetaKmsPlane *overlay_plane = find_plane_by_id (crtc_kms, plane_id);
+
+              if (!overlay_plane)
+                return FALSE;
+
+              plane_assignment = assign_plane (crtc_kms,
+                                               overlay_plane,
+                                               buffer,
+                                               kms_update,
+                                               flags,
+                                               &src_rect,
+                                               &dst_rect);
+              int64_t zpos = cogl_scanout_get_zpos (scanout);
+              meta_kms_plane_assignment_set_zpos (plane_assignment, zpos);
+              onscreen_native->active_overlay_plane_id = plane_id;
+            }
+          else
+            {
+              if (onscreen_native->active_overlay_plane_id != 0)
+                {
+                  MetaKmsPlane *old_overlay =
+                    find_plane_by_id (crtc_kms,
+                                      onscreen_native->active_overlay_plane_id);
+
+                  if (old_overlay)
+                    {
+                      meta_kms_update_unassign_plane (kms_update,
+                                                      kms_crtc,
+                                                      old_overlay);
+                    }
+                  onscreen_native->active_overlay_plane_id = 0;
+                }
+
+              plane_assignment = assign_primary_plane (crtc_kms,
+                                                       buffer,
+                                                       kms_update,
+                                                       flags,
+                                                       &src_rect,
+                                                       &dst_rect);
+            }
         }
       else
         {
@@ -778,16 +874,32 @@ meta_onscreen_native_flip_crtc (CoglOnscreen           *onscreen,
             .width = meta_drm_buffer_get_width (buffer),
             .height = meta_drm_buffer_get_height (buffer)
           };
+
+          if (onscreen_native->active_overlay_plane_id != 0)
+            {
+              MetaKmsPlane *old_overlay =
+                find_plane_by_id (crtc_kms,
+                                  onscreen_native->active_overlay_plane_id);
+
+              if (old_overlay)
+                {
+                  meta_kms_update_unassign_plane (kms_update,
+                                                  kms_crtc,
+                                                  old_overlay);
+                }
+              onscreen_native->active_overlay_plane_id = 0;
+            }
+
+          plane_assignment = assign_primary_plane (crtc_kms,
+                                                   buffer,
+                                                   kms_update,
+                                                   flags,
+                                                   &src_rect,
+                                                   &dst_rect);
         }
 
-      plane_assignment = assign_primary_plane (crtc_kms,
-                                               buffer,
-                                               kms_update,
-                                               flags,
-                                               &src_rect,
-                                               &dst_rect);
-
-      if (region && !mtk_region_is_empty (region))
+      if (region && !mtk_region_is_empty (region) &&
+          (!scanout || cogl_scanout_get_plane_id (scanout) == 0))
         meta_kms_plane_assignment_set_fb_damage (plane_assignment, region);
       break;
     case COGL_RENDER_DEVICE_MODE_SURFACELESS:
@@ -1998,6 +2110,53 @@ post_failed:
   notify_frame_info_complete (frame_info);
 }
 
+static gboolean
+test_plane_scanout (int64_t        zpos,
+                    MetaCrtcKms   *crtc_kms,
+                    MetaKmsPlane  *kms_plane,
+                    MetaDrmBuffer *buffer,
+                    MetaKmsDevice *kms_device,
+                    graphene_rect_t *src_rect,
+                    MtkRectangle    *dst_rect)
+{
+  MetaKmsUpdate *test_update;
+  g_autoptr (MetaKmsFeedback) kms_feedback = NULL;
+
+  uint32_t format = meta_drm_buffer_get_format (buffer);
+  uint64_t modifier = meta_drm_buffer_get_modifier (buffer);
+  GArray *modifiers = meta_kms_plane_get_modifiers_for_format (kms_plane, format);
+  if (!meta_kms_plane_is_format_supported (kms_plane, format))
+    return FALSE;
+  if (modifiers && modifiers->len && modifier != DRM_FORMAT_MOD_INVALID)
+    {
+      gboolean supported = FALSE;
+      for (guint i = 0; i < modifiers->len; i++)
+        supported |= g_array_index (modifiers, uint64_t, i) == modifier;
+      if (!supported)
+        return FALSE;
+    }
+
+  test_update = meta_kms_update_new (kms_device);
+  MetaKmsPlaneAssignment *assignment =
+    assign_plane (crtc_kms, kms_plane, buffer, test_update,
+                  META_KMS_ASSIGN_PLANE_FLAG_DISABLE_IMPLICIT_SYNC,
+                  src_rect, dst_rect);
+  meta_kms_plane_assignment_set_zpos (assignment, zpos);
+
+  meta_topic (META_DEBUG_KMS,
+              "Posting %s plane %u scanout test update for CRTC %u (%s)",
+              meta_kms_plane_type_to_string (meta_kms_plane_get_plane_type (kms_plane)),
+              meta_kms_plane_get_id (kms_plane),
+              meta_kms_crtc_get_id (meta_crtc_kms_get_kms_crtc (crtc_kms)),
+              meta_kms_device_get_path (kms_device));
+
+  kms_feedback =
+    meta_kms_device_process_update_sync (kms_device, test_update,
+                                         META_KMS_UPDATE_FLAG_TEST_ONLY);
+
+  return meta_kms_feedback_get_result (kms_feedback) == META_KMS_FEEDBACK_PASSED;
+}
+
 gboolean
 meta_onscreen_native_is_buffer_scanout_compatible (CoglOnscreen *onscreen,
                                                    CoglScanout  *scanout)
@@ -2007,42 +2166,61 @@ meta_onscreen_native_is_buffer_scanout_compatible (CoglOnscreen *onscreen,
   MetaCrtcKms *crtc_kms = META_CRTC_KMS (crtc);
   MetaGpuKms *gpu_kms;
   MetaKmsDevice *kms_device;
-  MetaKmsCrtc *kms_crtc;
-  MetaKmsUpdate *test_update;
   MetaDrmBuffer *buffer;
-  g_autoptr (MetaKmsFeedback) kms_feedback = NULL;
-  MetaKmsFeedbackResult result;
   graphene_rect_t src_rect;
   MtkRectangle dst_rect;
+  MetaKmsCrtc *kms_crtc;
+  const MetaKmsCrtcState *crtc_state;
+  gboolean covers_crtc;
 
   gpu_kms = META_GPU_KMS (meta_crtc_get_gpu (crtc));
   kms_device = meta_gpu_kms_get_kms_device (gpu_kms);
   kms_crtc = meta_crtc_kms_get_kms_crtc (crtc_kms);
-
-  test_update = meta_kms_update_new (kms_device);
+  crtc_state = meta_kms_crtc_get_current_state (kms_crtc);
 
   cogl_scanout_get_src_rect (scanout, &src_rect);
   cogl_scanout_get_dst_rect (scanout, &dst_rect);
-
   buffer = META_DRM_BUFFER (cogl_scanout_get_buffer (scanout));
-  assign_primary_plane (crtc_kms,
-                        buffer,
-                        test_update,
-                        META_KMS_ASSIGN_PLANE_FLAG_DISABLE_IMPLICIT_SYNC,
-                        &src_rect,
-                        &dst_rect);
 
-  meta_topic (META_DEBUG_KMS,
-              "Posting direct scanout test update for CRTC %u (%s) synchronously",
-              meta_kms_crtc_get_id (kms_crtc),
-              meta_kms_device_get_path (kms_device));
+  covers_crtc = crtc_state &&
+                dst_rect.x == 0 && dst_rect.y == 0 &&
+                dst_rect.width == crtc_state->rect.width &&
+                dst_rect.height == crtc_state->rect.height;
 
-  kms_feedback =
-    meta_kms_device_process_update_sync (kms_device, test_update,
-                                         META_KMS_UPDATE_FLAG_TEST_ONLY);
+  if (covers_crtc)
+    {
+      MetaKmsPlane *primary =
+        meta_crtc_kms_get_assigned_primary_plane (crtc_kms);
 
-  result = meta_kms_feedback_get_result (kms_feedback);
-  return result == META_KMS_FEEDBACK_PASSED;
+      if (test_plane_scanout (-1, crtc_kms, primary, buffer, kms_device,
+                              &src_rect, &dst_rect))
+        {
+          cogl_scanout_set_plane_id (scanout, 0);
+          return TRUE;
+        }
+    }
+
+  if (overlay_scanout_enabled ())
+    {
+      MetaKmsPlane *overlay =
+        meta_crtc_kms_get_assigned_overlay_plane (crtc_kms);
+
+      int64_t zpos;
+      if (overlay &&
+          meta_kms_plane_pick_overlay_zpos (overlay,
+                                            meta_crtc_kms_get_assigned_primary_plane (crtc_kms),
+                                            meta_crtc_kms_get_assigned_cursor_plane (crtc_kms),
+                                            &zpos) &&
+          test_plane_scanout (zpos, crtc_kms, overlay, buffer, kms_device,
+                              &src_rect, &dst_rect))
+        {
+          cogl_scanout_set_zpos (scanout, zpos);
+          cogl_scanout_set_plane_id (scanout, meta_kms_plane_get_id (overlay));
+          return TRUE;
+        }
+    }
+
+  return FALSE;
 }
 
 gboolean
@@ -2812,7 +2990,7 @@ create_bos_gbm_attempt (CoglOnscreen *onscreen,
   CoglRenderer *cogl_renderer = cogl_display_get_renderer (cogl_display);
   MetaCrtcKms *crtc_kms = META_CRTC_KMS (onscreen_native->crtc);
   MetaKmsPlane *kms_plane = NULL;
-  MetaRendererNativeGpuData *crtc_gpu_data = NULL;
+  MetaRendererNativeSecondaryGpuData *crtc_gpu_data = NULL;
   uint32_t gbm_flags = GBM_BO_USE_RENDERING;
   size_t num_bos = G_N_ELEMENTS (onscreen_native->gbm.bos);
   MetaRenderDevice *render_device;
@@ -2828,14 +3006,17 @@ create_bos_gbm_attempt (CoglOnscreen *onscreen,
   if (should_be_sharable)
     {
       MetaGpu *crtc_gpu = meta_crtc_get_gpu (onscreen_native->crtc);
+      MetaRenderDevice *crtc_render_device;
 
+      crtc_render_device =
+        meta_renderer_native_get_render_device (renderer_native,
+                                                META_GPU_KMS (crtc_gpu));
       crtc_gpu_data =
-        meta_renderer_native_get_gpu_data (renderer_native,
-                                           META_GPU_KMS (crtc_gpu));
+        meta_render_device_get_secondary_gpu_data (crtc_render_device);
     }
 
   if (!should_be_sharable ||
-      crtc_gpu_data->secondary.copy_mode ==
+      crtc_gpu_data->copy_mode ==
       META_SHARED_FRAMEBUFFER_COPY_MODE_ZERO)
     {
       kms_plane = meta_crtc_kms_get_assigned_primary_plane (crtc_kms);

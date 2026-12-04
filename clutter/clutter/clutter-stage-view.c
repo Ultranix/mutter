@@ -96,6 +96,7 @@ typedef struct _ClutterStageViewPrivate
   float refresh_rate;
   int64_t vblank_duration_us;
   ClutterFrameClock *frame_clock;
+  gboolean tile_rendering;
 
   struct {
     int frame_count;
@@ -782,6 +783,15 @@ clutter_stage_view_has_full_redraw_clip (ClutterStageView *view)
   return priv->has_redraw_clip && !priv->redraw_clip;
 }
 
+const MtkRegion *
+clutter_stage_view_peek_redraw_clip (ClutterStageView *view)
+{
+  ClutterStageViewPrivate *priv =
+    clutter_stage_view_get_instance_private (view);
+
+  return priv->redraw_clip;
+}
+
 MtkRegion *
 clutter_stage_view_take_accumulated_redraw_clip (ClutterStageView *view)
 {
@@ -895,6 +905,21 @@ clutter_stage_view_get_refresh_rate (ClutterStageView *view)
     clutter_stage_view_get_instance_private (view);
 
   return priv->refresh_rate;
+}
+
+void
+clutter_stage_view_set_tile_rendering (ClutterStageView *view, gboolean enabled)
+{
+  ClutterStageViewPrivate *priv = clutter_stage_view_get_instance_private (view);
+  priv->tile_rendering = enabled;
+  clutter_frame_clock_set_adaptive_deadline (priv->frame_clock, enabled);
+}
+
+gboolean
+clutter_stage_view_uses_tile_rendering (ClutterStageView *view)
+{
+  ClutterStageViewPrivate *priv = clutter_stage_view_get_instance_private (view);
+  return priv->tile_rendering;
 }
 
 /**

@@ -23,6 +23,10 @@
 
 #include "compositor/compositor-private.h"
 #include "compositor/edge-resistance.h"
+#ifdef HAVE_VULKAN
+#include "backends/meta-tile-vk.h"
+#include "compositor/meta-window-actor-private.h"
+#endif
 #include "core/meta-window-config-private.h"
 #include "core/window-private.h"
 #include "meta/meta-enum-types.h"
@@ -409,6 +413,11 @@ meta_window_drag_end (MetaWindowDrag *window_drag)
     meta_window_raise (grab_window);
 
   meta_window_grab_op_ended (grab_window, grab_op);
+
+#ifdef HAVE_VULKAN
+  if (meta_grab_op_is_moving (grab_op))
+    meta_tile_vk_drag_end ();
+#endif
 
   if (window_drag->grab)
     clutter_grab_dismiss (window_drag->grab);
@@ -2084,6 +2093,15 @@ meta_window_drag_begin (MetaWindowDrag      *window_drag,
   g_signal_emit_by_name (display, "grab-op-begin", grab_window, grab_op, sprite);
 
   meta_window_grab_op_began (grab_window, grab_op);
+
+#ifdef HAVE_VULKAN
+  if (meta_grab_op_is_moving (grab_op))
+    {
+      MetaWindowActor *actor = meta_window_actor_from_window (grab_window);
+      if (actor)
+        meta_tile_vk_drag_begin ((uint64_t) (uintptr_t) actor);
+    }
+#endif
 
   return TRUE;
 }

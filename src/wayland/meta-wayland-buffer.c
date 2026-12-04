@@ -53,6 +53,9 @@
 #include "backends/meta-backend-private.h"
 #include "clutter/clutter.h"
 #include "cogl/cogl-texture-private.h"
+#ifdef HAVE_VULKAN
+#include "cogl/driver/vk/cogl-vk-interop-private.h"
+#endif
 #include "cogl/cogl.h"
 #include "meta/util.h"
 #include "wayland/meta-wayland-dma-buf.h"
@@ -240,6 +243,9 @@ texture_from_bitmap (CoglBitmap  *bitmap,
   g_autoptr (CoglTexture) tex_sliced = NULL;
 
   tex = cogl_texture_2d_new_from_bitmap (bitmap);
+#ifdef HAVE_VULKAN
+  cogl_vk_texture_hint_streaming_upload (tex);
+#endif
 
   if (cogl_texture_allocate (tex, error))
     return g_steal_pointer (&tex);

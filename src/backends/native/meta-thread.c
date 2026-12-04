@@ -222,14 +222,13 @@ get_rtkit_property (MetaDBusRealtimeKit1  *rtkit_proxy,
 }
 
 static gboolean
-ensure_realtime_kit_proxy (MetaThread  *thread,
-                           GError     **error)
+ensure_rtkit_proxy (MetaDBusRealtimeKit1 **proxy,
+                    GError               **error)
 {
-  MetaThreadPrivate *priv = meta_thread_get_instance_private (thread);
   g_autoptr (MetaDBusRealtimeKit1) rtkit_proxy = NULL;
   g_autoptr (GError) local_error = NULL;
 
-  if (priv->kernel.rtkit_proxy)
+  if (*proxy)
     return TRUE;
 
   rtkit_proxy =
@@ -247,8 +246,15 @@ ensure_realtime_kit_proxy (MetaThread  *thread,
       return FALSE;
     }
 
-  priv->kernel.rtkit_proxy = g_steal_pointer (&rtkit_proxy);
+  *proxy = g_steal_pointer (&rtkit_proxy);
   return TRUE;
+}
+
+static gboolean
+ensure_realtime_kit_proxy (MetaThread *thread, GError **error)
+{
+  MetaThreadPrivate *priv = meta_thread_get_instance_private (thread);
+  return ensure_rtkit_proxy (&priv->kernel.rtkit_proxy, error);
 }
 
 static gboolean
@@ -300,24 +306,20 @@ request_high_priority_scheduling (MetaThread  *thread,
 }
 
 static gboolean
-request_realtime_scheduling (MetaThread  *thread,
-                             GError     **error)
+request_rtkit_realtime (MetaDBusRealtimeKit1 *proxy, uint64_t tid,
+                        const char *name, GError **error)
 {
-  MetaThreadPrivate *priv = meta_thread_get_instance_private (thread);
   g_autoptr (GError) local_error = NULL;
   int64_t rttime;
   struct rlimit rl;
   uint32_t priority;
 
-  if (!ensure_realtime_kit_proxy (thread, error))
-    return FALSE;
-
-  priority = meta_dbus_realtime_kit1_get_max_realtime_priority (priv->kernel.rtkit_proxy);
+  priority = meta_dbus_realtime_kit1_get_max_realtime_priority (proxy);
   if (priority == 0)
     {
       g_autoptr (GVariant) priority_variant = NULL;
 
-      priority_variant = get_rtkit_property (priv->kernel.rtkit_proxy,
+      priority_variant = get_rtkit_property (proxy,
                                              "MaxRealtimePriority",
                                              error);
       if (!priority_variant)
@@ -329,12 +331,12 @@ request_realtime_scheduling (MetaThread  *thread,
   if (priority == 0)
     g_warning ("Maximum real time scheduling priority is 0");
 
-  rttime = meta_dbus_realtime_kit1_get_rttime_usec_max (priv->kernel.rtkit_proxy);
+  rttime = meta_dbus_realtime_kit1_get_rttime_usec_max (proxy);
   if (rttime == 0)
     {
       g_autoptr (GVariant) rttime_variant = NULL;
 
-      rttime_variant = get_rtkit_property (priv->kernel.rtkit_proxy,
+      rttime_variant = get_rtkit_property (proxy,
                                            "RTTimeUSecMax",
                                            error);
       if (!rttime_variant)
@@ -356,9 +358,9 @@ request_realtime_scheduling (MetaThread  *thread,
     }
 
   meta_topic (META_DEBUG_BACKEND, "Setting '%s' thread real time priority to %d",
-              priv->name, priority);
-  if (!meta_dbus_realtime_kit1_call_make_thread_realtime_sync (priv->kernel.rtkit_proxy,
-                                                               priv->kernel.thread_id,
+              name, priority);
+  if (!meta_dbus_realtime_kit1_call_make_thread_realtime_sync (proxy,
+                                                               tid,
                                                                priority,
                                                                NULL,
                                                                &local_error))
@@ -369,6 +371,23 @@ request_realtime_scheduling (MetaThread  *thread,
     }
 
   return TRUE;
+}
+
+static gboolean
+request_realtime_scheduling (MetaThread *thread, GError **error)
+{
+  MetaThreadPrivate *priv = meta_thread_get_instance_private (thread);
+  return ensure_realtime_kit_proxy (thread, error) &&
+         request_rtkit_realtime (priv->kernel.rtkit_proxy, priv->kernel.thread_id,
+                                 priv->name, error);
+}
+
+gboolean
+meta_thread_request_realtime_for_tid (uint64_t tid, const char *name, GError **error)
+{
+  g_autoptr (MetaDBusRealtimeKit1) proxy = NULL;
+  return ensure_rtkit_proxy (&proxy, error) &&
+         request_rtkit_realtime (proxy, tid, name, error);
 }
 
 static gboolean

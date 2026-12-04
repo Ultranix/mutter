@@ -456,11 +456,36 @@ cogl_vk_strip_uniform_decls (GString *src)
       while (*s == ' ' || *s == '\t')
         s++;
 
-      if (sscanf (s, "uniform %31s %127[^;];", type, name) == 2 &&
-          strcmp (type, "sampler2D") != 0 &&
-          strncmp (type, "sampler", 7) != 0)
+      if (sscanf (s, "uniform %31s %127[^;];", type, name) == 2)
         {
-          /* drop — packed into UBO */
+          if (strcmp (type, "lowp") == 0 ||
+              strcmp (type, "mediump") == 0 ||
+              strcmp (type, "highp") == 0)
+            {
+              char real_type[32];
+              char real_name[128];
+              if (sscanf (s, "uniform %*31s %31s %127[^;];",
+                          real_type, real_name) == 2)
+                {
+                  g_strlcpy (type, real_type, sizeof (type));
+                  g_strlcpy (name, real_name, sizeof (name));
+                }
+            }
+
+          if (strncmp (type, "sampler", 7) == 0)
+            {
+              /* Vulkan GLSL forbids bare sampler uniforms without layout(binding).
+               * Alias custom snippet samplers (e.g. StScrollViewFade's `tex`) to
+               * cogl_sampler[0], and drop redundant `cogl_samplerN` decls.
+               */
+              g_strstrip (name);
+              if (name[0] != '\0' && !g_str_has_prefix (name, "cogl_sampler"))
+                g_string_append_printf (kept, "#define %s cogl_sampler[0]\n", name);
+            }
+          else
+            {
+              /* drop — packed into UBO */
+            }
         }
       else if (line_len > 0)
         {

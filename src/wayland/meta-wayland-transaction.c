@@ -27,6 +27,10 @@
 #include "wayland/meta-wayland-buffer.h"
 #include "wayland/meta-wayland-dma-buf.h"
 #include "wayland/meta-wayland-linux-drm-syncobj.h"
+#include "wayland/meta-wayland-surface-private.h"
+#ifdef HAVE_VULKAN
+#include "backends/meta-tile-vk.h"
+#endif
 #include "meta/meta-multi-texture.h"
 #include "cogl/cogl-texture-2d.h"
 #include "cogl/cogl-renderer.h"
@@ -430,6 +434,7 @@ meta_wayland_transaction_add_dma_buf_source (MetaWaylandTransaction *transaction
 
 static gboolean
 meta_wayland_transaction_add_drm_syncobj_source (MetaWaylandTransaction *transaction,
+                                                 MetaWaylandSurface     *surface,
                                                  MetaWaylandBuffer      *buffer,
                                                  MetaWaylandSyncPoint   *acquire)
 {
@@ -454,6 +459,37 @@ meta_wayland_transaction_add_drm_syncobj_source (MetaWaylandTransaction *transac
   g_hash_table_insert (transaction->buf_sources, buffer, source);
   g_source_attach (source, main_context);
   g_source_unref (source);
+
+#ifdef HAVE_VULKAN
+  if (surface)
+    {
+      int w = meta_wayland_surface_get_width (surface);
+      int h = meta_wayland_surface_get_height (surface);
+      if (w > 0 && h > 0)
+        {
+          int bypass_efd =
+            meta_wayland_sync_timeline_get_eventfd (acquire->timeline,
+                                                    acquire->sync_point,
+                                                    NULL);
+          if (bypass_efd >= 0)
+            {
+              int sync_fd =
+                meta_wayland_sync_timeline_export_sync_file (acquire->timeline,
+                                                             acquire->sync_point,
+                                                             NULL);
+              float abs_x = 0.0f, abs_y = 0.0f;
+              meta_wayland_surface_get_absolute_coordinates (surface, 0.0f, 0.0f,
+                                                             &abs_x, &abs_y);
+              meta_tile_vk_arm_syncobj_bypass_buffer ((uint64_t) (uintptr_t) surface,
+                                                      buffer,
+                                                      (uint32_t) w, (uint32_t) h,
+                                                      (int32_t) abs_x, (int32_t) abs_y,
+                                                      (uint32_t) w, (uint32_t) h,
+                                                      bypass_efd, sync_fd);
+            }
+        }
+    }
+#endif
 
   return TRUE;
 }
@@ -499,7 +535,7 @@ meta_wayland_transaction_commit (MetaWaylandTransaction *transaction)
           MetaWaylandBuffer *buffer = entry->state->buffer;
 
           if ((entry->state->drm_syncobj.acquire &&
-               meta_wayland_transaction_add_drm_syncobj_source (transaction, buffer,
+               meta_wayland_transaction_add_drm_syncobj_source (transaction, surface, buffer,
                                                                 entry->state->drm_syncobj.acquire))
               || (buffer &&
                   meta_wayland_transaction_add_dma_buf_source (transaction, buffer)))

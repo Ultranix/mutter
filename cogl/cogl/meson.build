@@ -80,6 +80,8 @@ cogl_noop_driver_sources = [
 cogl_vk_driver_sources = [
   'driver/vk/cogl-device-vk-private.h',
   'driver/vk/cogl-device-vk.c',
+  'driver/vk/cogl-vk-interop.c',
+  'driver/vk/cogl-vk-recovery.c',
   'driver/vk/cogl-image-vk-private.h',
   'driver/vk/cogl-image-vk.c',
   'driver/vk/cogl-fence-vk-private.h',
@@ -184,6 +186,11 @@ endif
 
 if have_vulkan
   cogl_driver_sources += cogl_vk_driver_sources
+  cogl_driver_sources += files('driver/vk/cogl-tile-vk.c', '../../src/tile-vk/tile_binner.c')
+  cogl_driver_sources += gnome.compile_resources('tile-vk-resources',
+    '../../src/tile-vk/shaders/tile.gresource.xml',
+    source_dir: mutter_srcdir / 'src/tile-vk/shaders',
+    c_name: 'mutter_tile_shaders')
 endif
 
 cogl_sources = [
