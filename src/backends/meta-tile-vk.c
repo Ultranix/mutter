@@ -155,13 +155,29 @@ maybe_configure_kms_overlay_target (TileView *state, ClutterStageView *view)
 
   MetaCrtcKms *crtc_kms = META_CRTC_KMS (crtc);
   MetaKmsCrtc *kms_crtc = meta_crtc_kms_get_kms_crtc (crtc_kms);
-  MetaKmsPlane *overlay = meta_crtc_kms_get_assigned_overlay_plane (crtc_kms);
-  if (!kms_crtc || !overlay)
+  if (!kms_crtc)
     return;
 
   MetaKmsDevice *kms_device = meta_kms_crtc_get_device (kms_crtc);
   MetaKms *kms = kms_device ? meta_kms_device_get_kms (kms_device) : NULL;
   if (!kms)
+    return;
+
+  MetaKmsPlane *overlay = meta_crtc_kms_get_assigned_overlay_plane (crtc_kms);
+  if (!overlay)
+    {
+      for (GList *l = meta_kms_device_get_planes (kms_device); l; l = l->next)
+        {
+          MetaKmsPlane *plane = l->data;
+          if (meta_kms_plane_get_plane_type (plane) == META_KMS_PLANE_TYPE_OVERLAY &&
+              meta_kms_plane_is_usable_with (plane, kms_crtc))
+            {
+              overlay = plane;
+              break;
+            }
+        }
+    }
+  if (!overlay)
     return;
 
   int dup_fd = GPOINTER_TO_INT (meta_kms_run_impl_task_sync (kms,
