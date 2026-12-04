@@ -50,10 +50,11 @@ enum
   CH_FENCE = 1 << 5,
   CH_BUF = 1 << 6,
   CH_DRAW = 1 << 7,
+  CH_TILE = 1 << 8,
 };
 
 #define CH_ALL (CH_VBO | CH_BARRIER | CH_READBACK | CH_MVP | CH_TEX | \
-                CH_FENCE | CH_BUF | CH_DRAW)
+                CH_FENCE | CH_BUF | CH_DRAW | CH_TILE)
 
 static gpointer
 init_debug (gpointer data)
@@ -93,6 +94,8 @@ init_debug (gpointer data)
             debug_mask |= CH_FENCE;
           else if (g_strcmp0 (p, "buf") == 0)
             debug_mask |= CH_BUF;
+          else if (g_strcmp0 (p, "tile") == 0)
+            debug_mask |= CH_TILE;
           else if (g_strcmp0 (p, "draw") == 0)
             debug_mask |= CH_DRAW;
           else if (g_strcmp0 (p, "all") == 0)
@@ -130,6 +133,8 @@ channel_bit (const char *channel)
     return CH_FENCE;
   if (g_strcmp0 (channel, "buf") == 0)
     return CH_BUF;
+  if (g_strcmp0 (channel, "tile") == 0)
+    return CH_TILE;
   if (g_strcmp0 (channel, "draw") == 0)
     return CH_DRAW;
   return CH_ALL;

@@ -96,6 +96,7 @@ typedef struct _ClutterStageViewPrivate
   float refresh_rate;
   int64_t vblank_duration_us;
   ClutterFrameClock *frame_clock;
+  gboolean tile_rendering;
 
   struct {
     int frame_count;
@@ -904,6 +905,21 @@ clutter_stage_view_get_refresh_rate (ClutterStageView *view)
     clutter_stage_view_get_instance_private (view);
 
   return priv->refresh_rate;
+}
+
+void
+clutter_stage_view_set_tile_rendering (ClutterStageView *view, gboolean enabled)
+{
+  ClutterStageViewPrivate *priv = clutter_stage_view_get_instance_private (view);
+  priv->tile_rendering = enabled;
+  clutter_frame_clock_set_adaptive_deadline (priv->frame_clock, enabled);
+}
+
+gboolean
+clutter_stage_view_uses_tile_rendering (ClutterStageView *view)
+{
+  ClutterStageViewPrivate *priv = clutter_stage_view_get_instance_private (view);
+  return priv->tile_rendering;
 }
 
 /**

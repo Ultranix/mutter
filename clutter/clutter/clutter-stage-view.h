@@ -69,6 +69,12 @@ void clutter_stage_view_get_offscreen_transformation_matrix (ClutterStageView  *
                                                              graphene_matrix_t *matrix);
 
 CLUTTER_EXPORT
+gboolean clutter_stage_view_uses_tile_rendering (ClutterStageView *view);
+
+CLUTTER_EXPORT
+void clutter_stage_view_set_tile_rendering (ClutterStageView *view, gboolean enabled);
+
+CLUTTER_EXPORT
 ClutterFrameClock * clutter_stage_view_get_frame_clock (ClutterStageView *view);
 
 CLUTTER_EXPORT

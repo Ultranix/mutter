@@ -199,7 +199,7 @@ meta_kms_plane_update_set_color_range (MetaKmsPlane                *plane,
                                        MetaKmsPlaneYCbCrColorRange  range)
 {
   MetaKmsProp *prop =
-    &plane->prop_table.props[META_KMS_PLANE_YCBCR_COLOR_RANGE_LIMITED];
+    &plane->prop_table.props[META_KMS_PLANE_PROP_YCBCR_COLOR_RANGE];
 
   g_return_if_fail (meta_kms_plane_is_color_range_handled (plane, range));
 
@@ -257,6 +257,42 @@ meta_kms_plane_is_color_range_handled (MetaKmsPlane                *plane,
     &plane->prop_table.props[META_KMS_PLANE_PROP_YCBCR_COLOR_RANGE];
 
   return prop->supported_variants & (1 << range);
+}
+
+gboolean
+meta_kms_plane_pick_overlay_zpos (MetaKmsPlane *overlay,
+                                 MetaKmsPlane *primary,
+                                 MetaKmsPlane *cursor,
+                                 int64_t      *write_zpos)
+{
+  MetaKmsProp *prop = &overlay->prop_table.props[META_KMS_PLANE_PROP_ZPOS];
+  MetaKmsProp *base = primary ? &primary->prop_table.props[META_KMS_PLANE_PROP_ZPOS] : NULL;
+  MetaKmsProp *top = cursor ? &cursor->prop_table.props[META_KMS_PLANE_PROP_ZPOS] : NULL;
+  uint64_t min, max;
+
+  *write_zpos = -1;
+  if (!base)
+    return FALSE;
+  if (!prop->prop_id && !base->prop_id)
+    return TRUE;
+  if (!prop->prop_id || !base->prop_id || base->value >= UINT32_MAX)
+    return FALSE;
+
+  min = MAX (prop->range_min, base->value + 1);
+  max = MIN (prop->range_max, UINT32_MAX);
+  if (top && top->prop_id)
+    {
+      if (top->value == 0)
+        return FALSE;
+      max = MIN (max, top->value - 1);
+    }
+  if (min > max)
+    return FALSE;
+  if (prop->immutable)
+    return prop->value >= min && prop->value <= max;
+
+  *write_zpos = CLAMP (prop->value, min, max);
+  return TRUE;
 }
 
 gboolean
@@ -587,6 +623,7 @@ init_properties (MetaKmsPlane            *plane,
           .num_enum_values = META_KMS_PLANE_ROTATION_BIT_N_PROPS,
           .default_value = META_KMS_PLANE_ROTATION_UNKNOWN,
         },
+      [META_KMS_PLANE_PROP_ZPOS] = { .name = "zpos", .type = DRM_MODE_PROP_RANGE },
       [META_KMS_PLANE_PROP_IN_FORMATS] =
         {
           .name = "IN_FORMATS",

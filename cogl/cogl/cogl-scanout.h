@@ -98,3 +98,9 @@ uint32_t cogl_scanout_get_plane_id (CoglScanout *scanout);
 COGL_EXPORT
 void cogl_scanout_set_plane_id (CoglScanout *scanout,
                                 uint32_t     plane_id);
+
+COGL_EXPORT
+void cogl_scanout_set_zpos (CoglScanout *scanout, int64_t zpos);
+
+COGL_EXPORT
+int64_t cogl_scanout_get_zpos (CoglScanout *scanout);

@@ -831,6 +831,8 @@ meta_onscreen_native_flip_crtc (CoglOnscreen           *onscreen,
                                                flags,
                                                &src_rect,
                                                &dst_rect);
+              int64_t zpos = cogl_scanout_get_zpos (scanout);
+              meta_kms_plane_assignment_set_zpos (plane_assignment, zpos);
               onscreen_native->active_overlay_plane_id = plane_id;
             }
           else
@@ -2109,7 +2111,8 @@ post_failed:
 }
 
 static gboolean
-test_plane_scanout (MetaCrtcKms   *crtc_kms,
+test_plane_scanout (int64_t        zpos,
+                    MetaCrtcKms   *crtc_kms,
                     MetaKmsPlane  *kms_plane,
                     MetaDrmBuffer *buffer,
                     MetaKmsDevice *kms_device,
@@ -2119,10 +2122,26 @@ test_plane_scanout (MetaCrtcKms   *crtc_kms,
   MetaKmsUpdate *test_update;
   g_autoptr (MetaKmsFeedback) kms_feedback = NULL;
 
+  uint32_t format = meta_drm_buffer_get_format (buffer);
+  uint64_t modifier = meta_drm_buffer_get_modifier (buffer);
+  GArray *modifiers = meta_kms_plane_get_modifiers_for_format (kms_plane, format);
+  if (!meta_kms_plane_is_format_supported (kms_plane, format))
+    return FALSE;
+  if (modifiers && modifiers->len && modifier != DRM_FORMAT_MOD_INVALID)
+    {
+      gboolean supported = FALSE;
+      for (guint i = 0; i < modifiers->len; i++)
+        supported |= g_array_index (modifiers, uint64_t, i) == modifier;
+      if (!supported)
+        return FALSE;
+    }
+
   test_update = meta_kms_update_new (kms_device);
-  assign_plane (crtc_kms, kms_plane, buffer, test_update,
-                META_KMS_ASSIGN_PLANE_FLAG_DISABLE_IMPLICIT_SYNC,
-                src_rect, dst_rect);
+  MetaKmsPlaneAssignment *assignment =
+    assign_plane (crtc_kms, kms_plane, buffer, test_update,
+                  META_KMS_ASSIGN_PLANE_FLAG_DISABLE_IMPLICIT_SYNC,
+                  src_rect, dst_rect);
+  meta_kms_plane_assignment_set_zpos (assignment, zpos);
 
   meta_topic (META_DEBUG_KMS,
               "Posting %s plane %u scanout test update for CRTC %u (%s)",
@@ -2173,7 +2192,7 @@ meta_onscreen_native_is_buffer_scanout_compatible (CoglOnscreen *onscreen,
       MetaKmsPlane *primary =
         meta_crtc_kms_get_assigned_primary_plane (crtc_kms);
 
-      if (test_plane_scanout (crtc_kms, primary, buffer, kms_device,
+      if (test_plane_scanout (-1, crtc_kms, primary, buffer, kms_device,
                               &src_rect, &dst_rect))
         {
           cogl_scanout_set_plane_id (scanout, 0);
@@ -2186,10 +2205,16 @@ meta_onscreen_native_is_buffer_scanout_compatible (CoglOnscreen *onscreen,
       MetaKmsPlane *overlay =
         meta_crtc_kms_get_assigned_overlay_plane (crtc_kms);
 
+      int64_t zpos;
       if (overlay &&
-          test_plane_scanout (crtc_kms, overlay, buffer, kms_device,
+          meta_kms_plane_pick_overlay_zpos (overlay,
+                                            meta_crtc_kms_get_assigned_primary_plane (crtc_kms),
+                                            meta_crtc_kms_get_assigned_cursor_plane (crtc_kms),
+                                            &zpos) &&
+          test_plane_scanout (zpos, crtc_kms, overlay, buffer, kms_device,
                               &src_rect, &dst_rect))
         {
+          cogl_scanout_set_zpos (scanout, zpos);
           cogl_scanout_set_plane_id (scanout, meta_kms_plane_get_id (overlay));
           return TRUE;
         }

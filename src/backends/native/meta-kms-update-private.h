@@ -75,6 +75,8 @@ typedef struct _MetaKmsPlaneAssignment
   MetaKmsAssignPlaneFlag flags;
   MetaKmsFbDamage *fb_damage;
   MetaKmsPlaneRotation rotation;
+  gboolean set_zpos;
+  uint64_t zpos;
 
   struct {
     gboolean has_update;

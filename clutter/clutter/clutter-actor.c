@@ -521,6 +521,9 @@
 #include "clutter/clutter-property-transition.h"
 #include "clutter/clutter-stage-private.h"
 #include "clutter/clutter-stage-view-private.h"
+#ifdef HAVE_FONTS
+#include "clutter/pango/clutter-text.h"
+#endif
 #include "clutter/clutter-timeline.h"
 #include "clutter/clutter-transition.h"
 #include "glib-object.h"
@@ -592,6 +595,7 @@ struct _ClutterActorPrivate
   unsigned int inhibit_culling_counter;
 
   ClutterOffscreenRedirect offscreen_redirect;
+  gboolean tile_cache_on_idle;
 
   /* This is an internal effect used to implement the
      offscreen-redirect property */
@@ -3394,7 +3398,8 @@ needs_flatten_effect (ClutterActor *self)
    * If it was implemented here using just priv->is_dirty then we would lose
    * the ability to animate opacity without repaints.
    */
-  if ((priv->offscreen_redirect & CLUTTER_OFFSCREEN_REDIRECT_ALWAYS) ||
+  if (priv->tile_cache_on_idle ||
+      (priv->offscreen_redirect & CLUTTER_OFFSCREEN_REDIRECT_ALWAYS) ||
       (priv->offscreen_redirect & CLUTTER_OFFSCREEN_REDIRECT_ON_IDLE))
     return TRUE;
   else if (priv->offscreen_redirect & CLUTTER_OFFSCREEN_REDIRECT_AUTOMATIC_FOR_OPACITY)
@@ -3670,6 +3675,16 @@ clutter_actor_paint (ClutterActor        *self,
    * applications to notify when the value of the
    * has_overlaps virtual changes.
    */
+#ifdef HAVE_FONTS
+  ClutterStageView *view = clutter_paint_context_get_stage_view (paint_context);
+
+  /* Reuse the offscreen effect's normal damage, resource scale and content
+   * invalidation for stable glyph trees. Editable text stays directly painted. */
+  priv->tile_cache_on_idle = view && clutter_stage_view_uses_tile_rendering (view) &&
+    CLUTTER_IS_TEXT (self) && !priv->offscreen_redirect &&
+    !clutter_text_get_editable (CLUTTER_TEXT (self)) &&
+    !clutter_actor_has_effects (self) && clutter_actor_get_paint_opacity (self) == 255;
+#endif
   add_or_remove_flatten_effect (self);
 
   culling_inhibited = priv->inhibit_culling_counter > 0;
@@ -3792,7 +3807,7 @@ clutter_actor_continue_paint (ClutterActor        *self,
         }
 
       if (priv->current_effect == priv->flatten_effect &&
-          priv->offscreen_redirect & CLUTTER_OFFSCREEN_REDIRECT_ON_IDLE &&
+          (priv->tile_cache_on_idle || (priv->offscreen_redirect & CLUTTER_OFFSCREEN_REDIRECT_ON_IDLE)) &&
           run_flags & CLUTTER_EFFECT_PAINT_ACTOR_DIRTY)
         run_flags |= CLUTTER_EFFECT_PAINT_BYPASS_EFFECT;
 

@@ -178,6 +178,9 @@ void meta_kms_plane_assignment_set_fb_damage (MetaKmsPlaneAssignment *plane_assi
                                               const MtkRegion        *region);
 
 META_EXPORT_TEST
+void meta_kms_plane_assignment_set_zpos (MetaKmsPlaneAssignment *assignment,
+                                    int64_t                 zpos);
+
 MetaKmsPlaneAssignment * meta_kms_update_assign_plane (MetaKmsUpdate          *update,
                                                        MetaKmsCrtc            *crtc,
                                                        MetaKmsPlane           *plane,

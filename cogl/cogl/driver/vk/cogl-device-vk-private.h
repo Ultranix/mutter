@@ -76,8 +76,22 @@ typedef VkResult (VKAPI_PTR *CoglVkGetDeviceFaultInfoEXT) (VkDevice device,
                                                            void     *pFaultCounts,
                                                            void     *pFaultInfo);
 
+typedef struct
+{
+  VkBuffer buffer;
+  VkDeviceMemory memory;
+  VkDeviceSize size;
+  gboolean busy;
+} CoglVkUploadSlot;
+
 struct _CoglVkDevice
 {
+  CoglVkUploadSlot upload_slots[3];
+  uint64_t tile_draws;
+  gboolean dual_source_blend;
+  gboolean integrated_gpu;
+  gpointer tile_renderer;
+  GDestroyNotify tile_renderer_destroy;
   GObject *image_memory_monitor;
   gint *image_memory_pressure;
   GQueue image_memory_pool;
@@ -93,6 +107,7 @@ struct _CoglVkDevice
   /* Only the thread running the Cogl context may submit to graphics_queue. */
   uint32_t graphics_queue_family;
   VkQueue graphics_queue;
+  gboolean graphics_supports_compute;
   /* A compute-only family when the GPU has one, else a second queue of the
    * graphics family, else graphics_queue itself.
    */
@@ -155,7 +170,7 @@ struct _CoglVkDevice
    */
   gboolean has_push_descriptor;
   gboolean has_global_priority;
-  /* Vulkan 1.3 core features; FALSE on older drivers. */
+  /* Vulkan 1.3 core or the corresponding device extensions. */
   gboolean has_synchronization2;
   gboolean has_dynamic_rendering;
   /* runtimeDescriptorArray, partiallyBound, non-uniform sampled image index. */
@@ -227,6 +242,7 @@ typedef struct
   VkCommandPool pool;
   uint64_t submit_serial;
   CoglVkRetireList retired;
+  CoglVkUploadSlot *upload_slot;
 } CoglVkOneshotPending;
 
 /* Drain inflight tickets whose timeline has signaled into fence_free. */

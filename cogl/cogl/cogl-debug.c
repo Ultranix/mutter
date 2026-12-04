@@ -69,6 +69,7 @@ static const int n_cogl_log_debug_keys =
 
 static const GDebugKey cogl_behavioural_debug_keys[] = {
   { "rectangles", COGL_DEBUG_RECTANGLES },
+  { "disable-tile-batching", COGL_DEBUG_DISABLE_TILE_BATCHING },
   { "disable-batching", COGL_DEBUG_DISABLE_BATCHING },
   { "disable-pbos", COGL_DEBUG_DISABLE_PBOS },
   { "disable-software-transform", COGL_DEBUG_DISABLE_SOFTWARE_TRANSFORM },

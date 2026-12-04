@@ -71,6 +71,7 @@ struct _MetaKmsProp
   uint64_t supported_variants;
 
   uint32_t prop_id;
+  gboolean immutable;
   uint64_t value;
 };
 
@@ -221,3 +222,5 @@ void meta_kms_impl_device_prepare_shutdown (MetaKmsImplDevice *impl_device);
 
 uint64_t meta_kms_prop_convert_value (MetaKmsProp *prop,
                                       uint64_t     value);
+
+uint64_t meta_kms_impl_device_get_state_generation (MetaKmsImplDevice *device);

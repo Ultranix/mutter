@@ -43,12 +43,19 @@
 #include "core/util-private.h"
 #include "meta/meta-backend.h"
 
+#ifdef HAVE_VULKAN
+#include "backends/meta-tile-vk.h"
+#endif
+
 #define MAX_STACK_RECTS 256
 
 typedef struct _MetaStageImplPrivate
 {
   MetaBackend *backend;
   int64_t global_frame_counter;
+#ifdef HAVE_VULKAN
+  gboolean tile_vk_enabled;
+#endif
 } MetaStageImplPrivate;
 
 G_DEFINE_TYPE_WITH_PRIVATE (MetaStageImpl, meta_stage_impl, CLUTTER_TYPE_STAGE_WINDOW)
@@ -673,6 +680,20 @@ meta_stage_impl_redraw_view_primary (MetaStageImpl    *stage_impl,
                                                    });
     }
 
+#ifdef HAVE_VULKAN
+  MetaStageImplPrivate *priv = meta_stage_impl_get_instance_private (stage_impl);
+  if (priv->tile_vk_enabled)
+    {
+      g_autoptr (MtkRegion) output_damage = NULL;
+
+      if (fb != onscreen)
+        output_damage = transform_swap_region_to_onscreen (stage_view, fb_clip_region);
+      meta_tile_vk_publish_view (meta_backend_get_stage (priv->backend),
+                                 stage_view, frame->frame_count,
+                                 output_damage ? output_damage : fb_clip_region);
+    }
+#endif
+
   if (G_UNLIKELY (paint_debug_flags & CLUTTER_DEBUG_PAINT_DAMAGE_REGION))
     {
       g_autoptr (MtkRegion) debug_redraw_clip = NULL;
@@ -804,6 +825,7 @@ meta_stage_impl_redraw_view (ClutterStageWindow *stage_window,
 {
   MetaStageImpl *stage_impl = META_STAGE_IMPL (stage_window);
   g_autoptr (CoglScanout) scanout = NULL;
+
 
   scanout = clutter_stage_view_take_scanout (stage_view);
   if (scanout)
@@ -949,6 +971,10 @@ meta_stage_impl_class_init (MetaStageImplClass *klass)
 static void
 meta_stage_impl_init (MetaStageImpl *stage)
 {
+#ifdef HAVE_VULKAN
+  MetaStageImplPrivate *priv = meta_stage_impl_get_instance_private (stage);
+  priv->tile_vk_enabled = g_strcmp0 (g_getenv ("MUTTER_TILE_VK"), "1") == 0;
+#endif
 }
 
 MetaBackend *

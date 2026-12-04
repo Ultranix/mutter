@@ -147,6 +147,10 @@ struct _ClutterFrameClock
 
   /* Maximum update duration estimate */
   int64_t max_update_duration_us;
+  gboolean adaptive_deadline;
+  unsigned int deadline_samples;
+  double duration_mean_us;
+  double duration_variance;
   /* Minimum update duration estimate */
   int64_t min_update_duration_us;
 
@@ -261,6 +265,8 @@ static void
 clutter_frame_clock_set_refresh_rate (ClutterFrameClock *frame_clock,
                                       float              refresh_rate)
 {
+  if (fabsf (refresh_rate - frame_clock->refresh_rate) > 0.1f)
+    frame_clock->deadline_samples = 0;
   frame_clock->refresh_rate = refresh_rate;
   frame_clock->refresh_interval_us =
     (int64_t) (0.5 + G_USEC_PER_SEC / refresh_rate);
@@ -807,6 +813,33 @@ clutter_frame_clock_notify_presented (ClutterFrameClock *frame_clock,
       update_duration_us = MIN (MAX (to_kms_ready_us, to_flip_us),
                                 3 * frame_clock->refresh_interval_us);
 
+      if (frame_clock->adaptive_deadline &&
+          frame_clock->mode == CLUTTER_FRAME_CLOCK_MODE_FIXED)
+        {
+          int64_t sample_us = update_duration_us + presented_frame->dispatch_lateness_us;
+          gboolean missed = presented_frame->target_presentation_time_us > 0 &&
+            frame_info->presentation_time - presented_frame->target_presentation_time_us >
+            frame_clock->refresh_interval_us / 2;
+
+          if (missed || !kms_ready_time_us || update_duration_us <= 0)
+            frame_clock->deadline_samples = 0;
+          else if (frame_clock->deadline_samples == 0)
+            {
+              frame_clock->duration_mean_us = sample_us;
+              frame_clock->duration_variance = 0;
+              frame_clock->deadline_samples = 1;
+            }
+          else
+            {
+              double delta = sample_us - frame_clock->duration_mean_us;
+              frame_clock->duration_mean_us += 0.2 * delta;
+              frame_clock->duration_variance =
+                0.8 * (frame_clock->duration_variance + 0.2 * delta * delta);
+              if (frame_clock->deadline_samples < 8)
+                frame_clock->deadline_samples++;
+            }
+        }
+
       adjust_update_duration_estimates (frame_clock,
                                         update_duration_us,
                                         presented_frame->dispatch_lateness_us);
@@ -1115,6 +1148,17 @@ clutter_frame_clock_estimate_max_update_time_us (ClutterFrameClock *frame_clock,
     frame_clock->deadline_evasion_us +
     frame_clock->vblank_duration_us +
     get_max_update_time_margin_us (frame_clock);
+
+  if (frame_clock->adaptive_deadline &&
+      frame_clock->mode == CLUTTER_FRAME_CLOCK_MODE_FIXED &&
+      frame_clock->deadline_samples >= 8)
+    {
+      int64_t jitter_us = ceil (2.0 * sqrt (frame_clock->duration_variance));
+
+      *max_update_time_estimate_us = ceil (frame_clock->duration_mean_us) +
+        MAX (clutter_max_render_time_constant_us, jitter_us) +
+        frame_clock->deadline_evasion_us + frame_clock->vblank_duration_us;
+    }
 
   *max_update_time_estimate_us = CLAMP (*max_update_time_estimate_us, 0,
                                         maximum_us);
@@ -1834,6 +1878,7 @@ clutter_frame_clock_set_mode (ClutterFrameClock     *frame_clock,
 
   g_assert (frame_clock->mode != CLUTTER_FRAME_CLOCK_MODE_PASSIVE);
 
+  frame_clock->deadline_samples = 0;
   frame_clock->mode = mode;
 
   switch (frame_clock->state)
@@ -2358,6 +2403,17 @@ clutter_frame_clock_class_init (ClutterFrameClockClass *klass)
                   NULL, NULL, NULL,
                   G_TYPE_NONE,
                   0);
+}
+
+void
+clutter_frame_clock_set_adaptive_deadline (ClutterFrameClock *frame_clock,
+                                           gboolean           enabled)
+{
+  if (frame_clock->adaptive_deadline != enabled)
+    {
+      frame_clock->adaptive_deadline = enabled;
+      frame_clock->deadline_samples = 0;
+    }
 }
 
 void

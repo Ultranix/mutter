@@ -18,6 +18,9 @@
  */
 
 #include "config.h"
+#include "cogl/driver/vk/cogl-vk-interop-private.h"
+#include "cogl/driver/vk/cogl-vk-recovery-private.h"
+#include <fcntl.h>
 
 #include "cogl/driver/vk/cogl-texture-driver-vk-private.h"
 #include "cogl/driver/vk/cogl-driver-vk-private.h"
@@ -47,9 +50,24 @@
 #include <string.h>
 #include <unistd.h>
 
+typedef struct
+{
+  int n_planes;
+  int fds[4];
+  uint32_t offsets[4], strides[4], fourcc;
+  uint64_t modifiers[4];
+  unsigned int ycbcr_index;
+  gboolean is_ycbcr;
+} RecoveryImport;
+
 struct _CoglTexture2DVk
 {
   CoglTexture2D parent_instance;
+  RecoveryImport *saved_import;
+  gboolean stream_upload;
+  gboolean blur_target;
+  GPtrArray *saved_levels;
+  gboolean cannot_restore;
   CoglVkImage *image;
   VkDescriptorSet descriptor_set;
   /* Wayland drm_syncobj acquire → TEMPORARY SYNC_FD wait on next draw. */
@@ -62,6 +80,25 @@ struct _CoglTextureDriverVk
 };
 
 G_DEFINE_FINAL_TYPE (CoglTexture2DVk, cogl_texture_2d_vk, COGL_TYPE_TEXTURE_2D)
+
+void
+cogl_vk_texture_hint_blur_target (CoglTexture *texture)
+{
+  if (COGL_IS_TEXTURE_2D_VK (texture))
+    COGL_TEXTURE_2D_VK (texture)->blur_target = TRUE;
+}
+
+void
+cogl_vk_texture_hint_streaming_upload (CoglTexture *texture)
+{
+  if (COGL_IS_TEXTURE_2D_VK (texture))
+    {
+      CoglDriverVk *driver = COGL_DRIVER_VK (
+        cogl_context_get_driver (cogl_texture_get_context (texture)));
+      COGL_TEXTURE_2D_VK (texture)->stream_upload = driver->recovery_resources != NULL;
+    }
+}
+
 G_DEFINE_FINAL_TYPE (CoglTextureDriverVk,
                      cogl_texture_driver_vk,
                      COGL_TYPE_TEXTURE_DRIVER)
@@ -731,7 +768,8 @@ upload_mip_level_via_staging (CoglTexture2DVk *tex_vk,
   uint32_t need_levels;
   uint32_t tex_w, tex_h;
   size_t staging_row;
-  size_t staging_size;
+  size_t staging_size, staging_capacity;
+  CoglVkUploadSlot *slot = NULL;
   VkBuffer staging = VK_NULL_HANDLE;
   VkDeviceMemory staging_mem = VK_NULL_HANDLE;
   VkBufferCreateInfo buf_info;
@@ -823,6 +861,7 @@ upload_mip_level_via_staging (CoglTexture2DVk *tex_vk,
 
   staging_row = (size_t) width * bpp;
   staging_size = staging_row * (size_t) height;
+  staging_capacity = staging_size;
 
   if (!flush_current_pass_for_upload (driver_vk, error))
     {
@@ -830,40 +869,68 @@ upload_mip_level_via_staging (CoglTexture2DVk *tex_vk,
       return FALSE;
     }
 
-  memset (&buf_info, 0, sizeof (buf_info));
-  buf_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-  buf_info.size = staging_size;
-  buf_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-  buf_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-  res = vkCreateBuffer (device->device, &buf_info, NULL, &staging);
-  if (res != VK_SUCCESS)
+  if (tex_vk->stream_upload && staging_size <= 32 * 1024 * 1024)
     {
-      g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                   "vkCreateBuffer (mip upload) failed (%d)", (int) res);
-      g_clear_pointer (&dst, cogl_vk_image_free);
-      return FALSE;
+      cogl_vk_device_reap_oneshots (device);
+      for (size_t i = 0; i < G_N_ELEMENTS (device->upload_slots); i++)
+        {
+          CoglVkUploadSlot *candidate = &device->upload_slots[i];
+          if (candidate->busy)
+            continue;
+          if (!slot || candidate->size >= staging_size)
+            slot = candidate;
+          if (candidate->size >= staging_size)
+            break;
+        }
     }
 
-  vkGetBufferMemoryRequirements (device->device, staging, &reqs);
-  mem_type = find_host_visible_mem_type (device, reqs.memoryTypeBits);
-  if (mem_type < 0)
+  if (slot && slot->size >= staging_size)
     {
-      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                           "No HOST_VISIBLE memory for mip upload staging");
-      goto out;
+      staging_capacity = slot->size;
+      staging = slot->buffer;
+      staging_mem = slot->memory;
+      slot->buffer = VK_NULL_HANDLE;
+      slot->memory = VK_NULL_HANDLE;
+      slot->size = 0;
     }
+  else
+    {
+      memset (&buf_info, 0, sizeof (buf_info));
+      buf_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+      buf_info.size = staging_size;
+      buf_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+      buf_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-  memset (&alloc_info, 0, sizeof (alloc_info));
-  alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-  alloc_info.allocationSize = reqs.size;
-  alloc_info.memoryTypeIndex = (uint32_t) mem_type;
-  res = vkAllocateMemory (device->device, &alloc_info, NULL, &staging_mem);
-  if (res != VK_SUCCESS)
-    goto out;
-  res = vkBindBufferMemory (device->device, staging, staging_mem, 0);
-  if (res != VK_SUCCESS)
-    goto out;
+      res = vkCreateBuffer (device->device, &buf_info, NULL, &staging);
+      if (res != VK_SUCCESS)
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                       "vkCreateBuffer (mip upload) failed (%d)", (int) res);
+          g_clear_pointer (&dst, cogl_vk_image_free);
+          return FALSE;
+        }
+
+      vkGetBufferMemoryRequirements (device->device, staging, &reqs);
+      mem_type = find_host_visible_mem_type (device, reqs.memoryTypeBits);
+      if (mem_type < 0)
+        {
+          g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                               "No HOST_VISIBLE memory for mip upload staging");
+          goto out;
+        }
+
+      memset (&alloc_info, 0, sizeof (alloc_info));
+      alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+      alloc_info.allocationSize = reqs.size;
+      alloc_info.memoryTypeIndex = (uint32_t) mem_type;
+      res = vkAllocateMemory (device->device, &alloc_info, NULL, &staging_mem);
+      if (res != VK_SUCCESS)
+        goto out;
+      res = vkBindBufferMemory (device->device, staging, staging_mem, 0);
+      if (res != VK_SUCCESS)
+        goto out;
+
+    }
 
   res = vkMapMemory (device->device, staging_mem, 0, staging_size, 0, &mapped);
   if (res != VK_SUCCESS)
@@ -1034,12 +1101,25 @@ upload_mip_level_via_staging (CoglTexture2DVk *tex_vk,
     CoglVkOneshotPending *pending =
       cogl_vk_device_defer_oneshot (device, fence, cmd, cmd_pool);
 
-    cogl_vk_retire_list_add_handle (&pending->retired,
-                                    COGL_VK_RETIRED_BUFFER,
-                                    (uint64_t) staging);
-    cogl_vk_retire_list_add_handle (&pending->retired,
-                                    COGL_VK_RETIRED_MEMORY,
-                                    (uint64_t) staging_mem);
+    if (slot)
+      {
+        vkDestroyBuffer (device->device, slot->buffer, NULL);
+        vkFreeMemory (device->device, slot->memory, NULL);
+        slot->size = staging_capacity;
+        slot->buffer = staging;
+        slot->memory = staging_mem;
+        slot->busy = TRUE;
+        pending->upload_slot = slot;
+      }
+    else
+      {
+        cogl_vk_retire_list_add_handle (&pending->retired,
+                                        COGL_VK_RETIRED_BUFFER,
+                                        (uint64_t) staging);
+        cogl_vk_retire_list_add_handle (&pending->retired,
+                                        COGL_VK_RETIRED_MEMORY,
+                                        (uint64_t) staging_mem);
+      }
     fence = VK_NULL_HANDLE;
     cmd = VK_NULL_HANDLE;
     staging = VK_NULL_HANDLE;
@@ -1207,6 +1287,64 @@ map_failed:
   return FALSE;
 }
 
+static void
+remember_pixels (CoglTexture2DVk *tex, int level, CoglPixelFormat format,
+                 int x, int y, int width, int height, const uint8_t *src,
+                 int stride)
+{
+  CoglTexture *texture = COGL_TEXTURE (tex);
+  int bpp = cogl_pixel_format_get_bytes_per_pixel (format, 0);
+  int w = MAX (1, cogl_texture_get_width (texture) >> level);
+  int h = MAX (1, cogl_texture_get_height (texture) >> level);
+  uint8_t *pixels;
+
+  if (!tex->saved_levels)
+    tex->saved_levels = g_ptr_array_new_with_free_func (g_free);
+  if (tex->saved_levels->len <= level)
+    g_ptr_array_set_size (tex->saved_levels, level + 1);
+  pixels = g_ptr_array_index (tex->saved_levels, level);
+  if (!pixels)
+    {
+      pixels = g_malloc0_n (h, (size_t) w * bpp);
+      g_ptr_array_index (tex->saved_levels, level) = pixels;
+    }
+  for (int row = 0; row < height; row++)
+    memcpy (pixels + ((size_t) (y + row) * w + x) * bpp,
+            src + (size_t) row * stride, (size_t) width * bpp);
+}
+
+static gboolean
+track_texture (CoglTexture2DVk *tex)
+{
+  CoglVkDevice *dev = peek_vk_device_from_texture (COGL_TEXTURE (tex));
+  if (!dev || !dev->owner || !dev->owner->recovery_resources || dev->owner->recovering)
+    return FALSE;
+  cogl_vk_recovery_track (dev->owner, G_OBJECT (tex));
+  return TRUE;
+}
+
+static void
+remember_import (CoglTexture2DVk *tex, uint32_t fourcc, int n_planes,
+                 const int *fds, const uint32_t *strides, const uint32_t *offsets,
+                 const uint64_t *modifiers)
+{
+  if (!track_texture (tex))
+    return;
+  RecoveryImport *recipe = g_new0 (RecoveryImport, 1);
+  recipe->fourcc = fourcc;
+  recipe->n_planes = n_planes;
+  for (int i = 0; i < n_planes; i++)
+    {
+      recipe->fds[i] = fcntl (fds[i], F_DUPFD_CLOEXEC, 0);
+      if (recipe->fds[i] < 0)
+        tex->cannot_restore = TRUE;
+      recipe->strides[i] = strides[i];
+      recipe->offsets[i] = offsets[i];
+      recipe->modifiers[i] = modifiers ? modifiers[i] : DRM_FORMAT_MOD_INVALID;
+    }
+  tex->saved_import = recipe;
+}
+
 static gboolean
 cogl_texture_2d_vk_copy_from_bitmap (CoglTexture2D  *tex_2d,
                                      int             src_x,
@@ -1232,6 +1370,7 @@ cogl_texture_2d_vk_copy_from_bitmap (CoglTexture2D  *tex_2d,
   CoglVkImage *img;
   uint32_t bpp;
   gboolean use_staging;
+  gboolean save;
 
   if (!device)
     {
@@ -1260,9 +1399,18 @@ cogl_texture_2d_vk_copy_from_bitmap (CoglTexture2D  *tex_2d,
     return FALSE;
 
   rowstride = cogl_bitmap_get_rowstride (src_bmp);
+  save = track_texture (tex_vk) && !tex_vk->saved_import;
 
   /* level≠0, or level0 into an already-optimal / multi-mip image → staging. */
-  use_staging = (level != 0) ||
+  /* On UMA a full upload into a linear sampled image avoids the extra
+   * system-memory read and write of a staging copy. Switch a busy texture
+   * to optimal storage when incremental copies cover less than half its
+   * area, instead of copying its entire contents for each partial update. */
+  gboolean stage_damage = tex_vk->stream_upload && device->integrated_gpu &&
+    tex_vk->image && tex_vk->image->host_visible && tex_vk->image->gpu_used &&
+    (uint64_t) width * height * 2 < (uint64_t) tex_vk->image->width * tex_vk->image->height;
+
+  use_staging = (level != 0) || stage_damage ||
                 !can_upload_linear (device, cogl_vk_format_from_cogl (format)) ||
                 (tex_vk->image &&
                  (!tex_vk->image->host_visible ||
@@ -1277,6 +1425,9 @@ cogl_texture_2d_vk_copy_from_bitmap (CoglTexture2D  *tex_2d,
                                          cogl_vk_format_from_cogl (format),
                                          src_x, src_y, width, height,
                                          dst_x, dst_y, level, error);
+      if (ok && save)
+        remember_pixels (tex_vk, level, format, dst_x, dst_y, width, height,
+                         data + (size_t) src_y * rowstride + src_x * bpp, rowstride);
       cogl_bitmap_unmap (src_bmp);
       return ok;
     }
@@ -1297,6 +1448,9 @@ cogl_texture_2d_vk_copy_from_bitmap (CoglTexture2D  *tex_2d,
                                             data,
                                             (uint32_t) rowstride,
                                             error);
+      if (img && save)
+        remember_pixels (tex_vk, level, format, dst_x, dst_y, width, height,
+                         data + (size_t) src_y * rowstride + src_x * bpp, rowstride);
       cogl_bitmap_unmap (src_bmp);
       if (!img)
         return FALSE;
@@ -1357,6 +1511,9 @@ cogl_texture_2d_vk_copy_from_bitmap (CoglTexture2D  *tex_2d,
                                           data, rowstride, bpp,
                                           src_x, src_y, width, height,
                                           dst_x, dst_y, error);
+        if (ok && save)
+          remember_pixels (tex_vk, level, format, dst_x, dst_y, width, height,
+                           data + (size_t) src_y * rowstride + src_x * bpp, rowstride);
         cogl_bitmap_unmap (src_bmp);
         return ok;
       }
@@ -1406,6 +1563,9 @@ cogl_texture_2d_vk_copy_from_bitmap (CoglTexture2D  *tex_2d,
     vkUnmapMemory (device->device, tex_vk->image->memories[0]);
   }
 
+  if (save)
+    remember_pixels (tex_vk, level, format, dst_x, dst_y, width, height,
+                         data + (size_t) src_y * rowstride + src_x * bpp, rowstride);
   cogl_bitmap_unmap (src_bmp);
   return TRUE;
 }
@@ -1470,6 +1630,15 @@ allocate_with_size (CoglTexture2DVk   *tex_vk,
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
+    if (tex_vk->blur_target && driver_vk->recovery_resources &&
+        vk_format == VK_FORMAT_R8G8B8A8_UNORM)
+      {
+        VkFormatProperties properties;
+        vkGetPhysicalDeviceFormatProperties (device->physical_device, vk_format, &properties);
+        if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
+          usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+      }
+
     cogl_vk_debug_log (
       "tex",
       "allocate_with_size %dx%d → OPTIMAL usage=0x%x vk_fmt=%d cogl_fmt=%d "
@@ -1489,6 +1658,17 @@ allocate_with_size (CoglTexture2DVk   *tex_vk,
                                                internal_format,
                                                usage,
                                                error);
+    if (!tex_vk->image && (usage & VK_IMAGE_USAGE_STORAGE_BIT))
+      {
+        if (error)
+          g_clear_error (error);
+        usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+        tex_vk->image = cogl_vk_image_new_optimal (device, loader->src.sized.width,
+                                                   loader->src.sized.height, vk_format,
+                                                   internal_format, usage, error);
+      }
+    if (tex_vk->image)
+      tex_vk->image->blur_storage = (usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
   }
   if (!tex_vk->image)
     return FALSE;
@@ -1559,7 +1739,7 @@ allocate_from_bitmap (CoglTexture2DVk   *tex_vk,
   if (!data)
     return FALSE;
 
-  if (can_upload_linear (device, vk_format))
+  if ((!tex_vk->stream_upload || device->integrated_gpu) && can_upload_linear (device, vk_format))
     {
       tex_vk->image = cogl_vk_image_new_host_visible (device,
                                                       (uint32_t) width,
@@ -1584,6 +1764,8 @@ allocate_from_bitmap (CoglTexture2DVk   *tex_vk,
           return FALSE;
         }
     }
+  if (tex_vk->image && track_texture (tex_vk))
+    remember_pixels (tex_vk, 0, format, 0, 0, width, height, data, rowstride);
   cogl_bitmap_unmap (upload_bmp);
 
   if (!tex_vk->image)
@@ -1725,6 +1907,9 @@ allocate_from_egl_image (CoglTexture2DVk   *tex_vk,
                                                ycbcr,
                                                error);
 
+  if (tex_vk->image)
+    remember_import (tex_vk, fourcc, n_planes, fds, strides, offsets, mods);
+
   for (i = 0; i < n_planes; i++)
     {
       if (fds[i] >= 0)
@@ -1762,6 +1947,7 @@ cogl_texture_2d_vk_allocate (CoglTexture *tex,
 
   g_return_val_if_fail (loader, FALSE);
 
+  track_texture (tex_vk);
   switch (loader->src_type)
     {
     case COGL_TEXTURE_SOURCE_TYPE_SIZE:
@@ -1779,6 +1965,75 @@ cogl_texture_2d_vk_allocate (CoglTexture *tex,
     }
 
   g_return_val_if_reached (FALSE);
+}
+
+void
+cogl_texture_vk_release_storage (CoglTexture2DVk *tex)
+{
+  if (tex->saved_import && tex->image)
+    {
+      tex->saved_import->is_ycbcr = tex->image->is_ycbcr;
+      tex->saved_import->ycbcr_index = tex->image->ycbcr_index;
+    }
+  tex->descriptor_set = VK_NULL_HANDLE; /* old pool is destroyed as a unit */
+  g_clear_pointer (&tex->image, cogl_vk_image_free);
+}
+
+gboolean
+cogl_texture_vk_restore_storage (CoglTexture2DVk *tex, GError **error)
+{
+  CoglTexture *texture = COGL_TEXTURE (tex);
+  CoglPixelFormat format = COGL_TEXTURE_2D (tex)->internal_format;
+  int width = cogl_texture_get_width (texture);
+  int height = cogl_texture_get_height (texture);
+  CoglVkDevice *dev = peek_vk_device_from_texture (texture);
+  RecoveryImport *recipe = tex->saved_import;
+  if (tex->cannot_restore)
+    {
+      g_set_error_literal (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                           "Texture has no reusable source after reset");
+      return FALSE;
+    }
+  if (recipe)
+    {
+      VkSamplerYcbcrConversion conversion = VK_NULL_HANDLE;
+      if (recipe->is_ycbcr)
+        conversion = cogl_vk_pipeline_cache_peek_ycbcr_conversion (
+          dev->owner->pipeline_cache, recipe->ycbcr_index);
+      tex->image = cogl_vk_image_import_dmabuf (dev, width, height, recipe->fourcc,
+                                                recipe->n_planes, recipe->fds,
+                                                recipe->strides, recipe->offsets,
+                                                recipe->modifiers, conversion, error);
+      if (tex->image)
+        tex->image->ycbcr_index = recipe->ycbcr_index;
+      return tex->image != NULL;
+    }
+  if (!cogl_texture_is_allocated (texture))
+    return TRUE;
+  CoglTextureLoader loader = { .src_type = COGL_TEXTURE_SOURCE_TYPE_SIZE };
+  loader.src.sized.format = format;
+  loader.src.sized.width = width;
+  loader.src.sized.height = height;
+  if (!allocate_with_size (tex, &loader, error))
+    return FALSE;
+  if (tex->saved_levels)
+    for (guint level = 0; level < tex->saved_levels->len; level++)
+      {
+        uint8_t *pixels = g_ptr_array_index (tex->saved_levels, level);
+        int w = MAX (1, width >> level), h = MAX (1, height >> level);
+        if (pixels)
+          {
+            g_autoptr (CoglBitmap) bitmap =
+              cogl_bitmap_new_for_data (cogl_texture_get_context (texture), w, h,
+                                        format, w * cogl_pixel_format_get_bytes_per_pixel (format, 0),
+                                        pixels);
+            if (!cogl_texture_2d_vk_copy_from_bitmap (COGL_TEXTURE_2D (tex), 0, 0,
+                                                       w, h, bitmap, 0, 0, level, error))
+              return FALSE;
+          }
+      }
+  COGL_TEXTURE_2D (tex)->mipmaps_dirty = TRUE;
+  return TRUE;
 }
 
 static void
@@ -1814,6 +2069,14 @@ cogl_texture_2d_vk_dispose (GObject *object)
       tex_vk->pending_acquire_sync_fd = -1;
     }
 
+  if (tex_vk->saved_import)
+    {
+      for (int i = 0; i < tex_vk->saved_import->n_planes; i++)
+        if (tex_vk->saved_import->fds[i] >= 0)
+          close (tex_vk->saved_import->fds[i]);
+      g_clear_pointer (&tex_vk->saved_import, g_free);
+    }
+  g_clear_pointer (&tex_vk->saved_levels, g_ptr_array_unref);
   G_OBJECT_CLASS (cogl_texture_2d_vk_parent_class)->dispose (object);
 }
 
@@ -1843,7 +2106,8 @@ get_data_ycbcr_via_rgba (CoglTexture2DVk *tex_vk,
   uint32_t bpp;
   int width, height, y;
   size_t staging_row;
-  size_t staging_size;
+  size_t staging_size, staging_capacity;
+  CoglVkUploadSlot *slot = NULL;
   VkBuffer staging = VK_NULL_HANDLE;
   VkDeviceMemory staging_mem = VK_NULL_HANDLE;
   VkBufferCreateInfo buf_info;
@@ -1894,6 +2158,7 @@ get_data_ycbcr_via_rgba (CoglTexture2DVk *tex_vk,
   height = cogl_texture_get_height (tex);
   staging_row = (size_t) width * bpp;
   staging_size = staging_row * (size_t) height;
+  staging_capacity = staging_size;
 
   if (!flush_current_pass_for_upload (driver_vk, &error))
     return FALSE;
@@ -2109,7 +2374,8 @@ get_data_via_staging (CoglTexture2DVk *tex_vk,
   uint32_t bpp;
   int width, height, y;
   size_t staging_row;
-  size_t staging_size;
+  size_t staging_size, staging_capacity;
+  CoglVkUploadSlot *slot = NULL;
   VkBuffer staging = VK_NULL_HANDLE;
   VkDeviceMemory staging_mem = VK_NULL_HANDLE;
   VkBufferCreateInfo buf_info;
@@ -2177,6 +2443,7 @@ get_data_via_staging (CoglTexture2DVk *tex_vk,
   height = cogl_texture_get_height (tex);
   staging_row = (size_t) width * bpp;
   staging_size = staging_row * (size_t) height;
+  staging_capacity = staging_size;
 
   if (!flush_current_pass_for_upload (driver_vk, &error))
     {
@@ -2648,6 +2915,7 @@ cogl_texture_2d_vk_new_from_dmabuf (CoglContext    *ctx,
       return NULL;
     }
 
+  remember_import (tex_vk, drm_fourcc, n_planes, fds, strides, offsets, modifiers);
   tex_vk->image->ycbcr_index = import.ycbcr_index;
   COGL_TEXTURE_2D (tex_vk)->internal_format = format;
   /* RGB: staging. YCbCr/NV12: resolve→RGBA then staging when ICD has
@@ -2682,6 +2950,8 @@ cogl_texture_2d_vk_new_from_image (CoglContext *ctx,
                                                               image->height, format,
                                                               loader));
   texture->image = image;
+  if (track_texture (texture))
+    texture->cannot_restore = TRUE;
   COGL_TEXTURE_2D (texture)->internal_format = format;
   COGL_TEXTURE_2D (texture)->is_get_data_supported = TRUE;
   _cogl_texture_set_allocated (COGL_TEXTURE (texture), format,

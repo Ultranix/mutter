@@ -1109,9 +1109,19 @@ subdir('helpers')
 
 subdir('third_party')
 
+tile_libraries = []
+if have_vulkan
+  tile_threads = dependency('threads')
+  mutter_sources += ['backends/meta-tile-vk.c']
+  subdir('tile-vk')
+  subdir('rt-engine')
+  mutter_deps += [vulkan_dep, tile_threads]
+endif
+
 libmutter = library(libmutter_name,
   mutter_sources,
   mutter_built_sources,
+  link_with: tile_libraries,
   version: '0.0.0',
   soversion: 0,
   gnu_symbol_visibility: 'hidden',

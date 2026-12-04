@@ -29,3 +29,5 @@ META_EXPORT_TEST
 MetaThreadType meta_thread_get_thread_type (MetaThread *thread);
 
 GThread * meta_thread_get_thread (MetaThread *thread);
+
+gboolean meta_thread_request_realtime_for_tid (uint64_t tid, const char *name, GError **error);

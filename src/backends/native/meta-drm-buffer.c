@@ -52,6 +52,7 @@ typedef struct _MetaDrmBufferPrivate
   MetaDrmBufferFlags flags;
 
   uint32_t fb_id;
+  MetaDrmFbArgs explicit_layout;
   uint32_t handle;
 } MetaDrmBufferPrivate;
 
@@ -64,6 +65,13 @@ meta_drm_buffer_get_device_file (MetaDrmBuffer *buffer)
   MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
 
   return priv->device_file;
+}
+
+const MetaDrmFbArgs *
+meta_drm_buffer_get_explicit_layout (MetaDrmBuffer *buffer)
+{
+  MetaDrmBufferPrivate *priv = meta_drm_buffer_get_instance_private (buffer);
+  return priv->explicit_layout.width ? &priv->explicit_layout : NULL;
 }
 
 gboolean
@@ -111,6 +119,7 @@ meta_drm_buffer_do_ensure_fb_id (MetaDrmBuffer        *buffer,
                        g_strerror (errno));
           return FALSE;
         }
+      priv->explicit_layout = *fb_args;
     }
   else if (drmModeAddFB2 (fd,
                           fb_args->width,

@@ -685,6 +685,14 @@ meta_kms_plane_assignment_set_fb_damage (MetaKmsPlaneAssignment *plane_assignmen
 }
 
 void
+meta_kms_plane_assignment_set_zpos (MetaKmsPlaneAssignment *assignment,
+                                    int64_t                 zpos)
+{
+  assignment->set_zpos = zpos >= 0;
+  assignment->zpos = MAX (zpos, 0);
+}
+
+void
 meta_kms_plane_assignment_set_rotation (MetaKmsPlaneAssignment *plane_assignment,
                                         MetaKmsPlaneRotation    rotation)
 {

@@ -25,6 +25,7 @@
 #include <libevdev/libevdev-uinput.h>
 #include <linux/input-event-codes.h>
 #include <stdio.h>
+#include <unistd.h>
 
 struct libevdev_uinput *
 meta_create_test_keyboard (void)

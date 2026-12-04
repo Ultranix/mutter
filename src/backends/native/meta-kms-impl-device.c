@@ -107,6 +107,7 @@ typedef struct _MetaKmsImplDevicePrivate
   MetaKmsDevice *device;
   MetaKmsImpl *impl;
 
+  uint64_t state_generation;
   int fd_hold_count;
   MetaDeviceFile *device_file;
   GSource *fd_source;
@@ -149,6 +150,13 @@ G_DEFINE_TYPE_WITH_CODE (MetaKmsImplDevice, meta_kms_impl_device,
                          G_ADD_PRIVATE (MetaKmsImplDevice)
                          G_IMPLEMENT_INTERFACE (G_TYPE_INITABLE,
                                                 initable_iface_init))
+
+uint64_t
+meta_kms_impl_device_get_state_generation (MetaKmsImplDevice *device)
+{
+  MetaKmsImplDevicePrivate *priv = meta_kms_impl_device_get_instance_private (device);
+  return priv->state_generation;
+}
 
 MetaKmsImpl *
 meta_kms_impl_device_get_impl (MetaKmsImplDevice *impl_device)
@@ -965,6 +973,7 @@ meta_kms_impl_device_update_prop_table (MetaKmsImplDevice *impl_device,
         }
 
       prop->prop_id = prop_id;
+      prop->immutable = (drm_prop->flags & DRM_MODE_PROP_IMMUTABLE) != 0;
 
       if (prop->type == DRM_MODE_PROP_BITMASK ||
           prop->type == DRM_MODE_PROP_ENUM)
@@ -1134,6 +1143,7 @@ meta_kms_impl_device_update_states (MetaKmsImplDevice *impl_device,
 
   meta_assert_in_kms_impl (meta_kms_impl_get_kms (priv->impl));
 
+  priv->state_generation++;
   meta_topic (META_DEBUG_KMS, "Updating device state for %s", priv->path);
 
   had_fd_open = !!priv->device_file;
@@ -2528,6 +2538,7 @@ meta_kms_impl_device_unhold_fd (MetaKmsImplDevice *impl_device)
   priv->fd_hold_count--;
   if (priv->fd_hold_count == 0)
     {
+      priv->state_generation++;
       g_clear_pointer (&priv->device_file, meta_device_file_release);
       clear_fd_source (impl_device);
     }

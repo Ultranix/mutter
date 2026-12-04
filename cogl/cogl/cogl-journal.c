@@ -44,6 +44,10 @@
 #include "cogl/cogl-trace.h"
 #include "cogl/cogl-private.h"
 
+#ifdef HAVE_VULKAN
+#include "cogl/driver/vk/cogl-tile-vk-private.h"
+#endif
+
 #include <string.h>
 #include <gmodule.h>
 #include <math.h>
@@ -1362,6 +1366,7 @@ _cogl_journal_flush (CoglJournal *journal)
   CoglFramebuffer *framebuffer;
   CoglContext *ctx;
   CoglJournalFlushState state;
+  unsigned int ordinary_count = journal->entries->len;
   int i;
   COGL_STATIC_TIMER (flush_timer,
                      "Mainloop", /* parent */
@@ -1431,6 +1436,15 @@ _cogl_journal_flush (CoglJournal *journal)
                       &state); /* data */
     }
 
+#ifdef HAVE_VULKAN
+  if (cogl_vk_try_draw_tile_journal (journal, 0, &ordinary_count))
+    {
+      _cogl_journal_discard (journal);
+      COGL_TIMER_STOP (_cogl_uprof_context, flush_timer);
+      return;
+    }
+#endif
+
   /* We upload the vertices after the clip stack pass in case it
      modifies the entries */
   state.attribute_buffer =
@@ -1462,11 +1476,35 @@ _cogl_journal_flush (CoglJournal *journal)
    *      Note: Splitting by modelview changes is skipped when are doing the
    *      vertex transformation in software at log time.
    */
-  batch_and_call ((CoglJournalEntry *)journal->entries->data,
-                  journal->entries->len,
-                  compare_entry_viewports,
-                  _cogl_journal_flush_viewport_and_entries,
-                  &state);
+  CoglJournalEntry *entries = (CoglJournalEntry *) journal->entries->data;
+#ifdef HAVE_VULKAN
+  /* Also tile-batch a clean prefix before an ineligible middle entry (e.g. a
+   * custom-shader actor sandwiched between ordinary windows). */
+  if (ordinary_count >= 3 &&
+      ordinary_count < journal->entries->len &&
+      cogl_vk_try_draw_tile_journal_range (journal, 0, ordinary_count - 1, NULL))
+    {
+      state.array_offset = entries[ordinary_count - 1].array_offset;
+      batch_and_call (entries + (ordinary_count - 1), 1,
+                      compare_entry_viewports,
+                      _cogl_journal_flush_viewport_and_entries,
+                      &state);
+    }
+  else
+#endif
+  batch_and_call (entries, ordinary_count, compare_entry_viewports,
+                  _cogl_journal_flush_viewport_and_entries, &state);
+#ifdef HAVE_VULKAN
+  /* Preserve paint order when e.g. a custom background shader precedes
+   * ordinary windows. The VBO cursor already points past the prefix. */
+  if (ordinary_count < journal->entries->len &&
+      !cogl_vk_try_draw_tile_journal (journal, ordinary_count, NULL))
+    {
+      state.array_offset = entries[ordinary_count].array_offset;
+      batch_and_call (entries + ordinary_count, journal->entries->len - ordinary_count,
+                      compare_entry_viewports, _cogl_journal_flush_viewport_and_entries, &state);
+    }
+#endif
 
   for (i = 0; i < state.attributes->len; i++)
     g_object_unref (g_array_index (state.attributes, CoglAttribute *, i));
@@ -1643,8 +1681,8 @@ _cogl_journal_log_quad (CoglJournal  *journal,
   COGL_TIMER_STOP (_cogl_uprof_context, log_timer);
 }
 
-static void
-entry_to_screen_polygon (CoglFramebuffer *framebuffer,
+void
+_cogl_journal_entry_to_screen_polygon (CoglFramebuffer *framebuffer,
                          const CoglJournalEntry *entry,
                          float *vertices,
                          float *poly)
@@ -1682,27 +1720,14 @@ entry_to_screen_polygon (CoglFramebuffer *framebuffer,
    */
 
   cogl_matrix_entry_get (entry->modelview_entry, &modelview);
-  cogl_graphene_matrix_transform_points (&modelview,
-                                         2, /* n_components */
-                                         sizeof (float) * 4, /* stride_in */
-                                         poly, /* points_in */
-                                         /* strideout */
-                                         sizeof (float) * 4,
-                                         poly, /* points_out */
-                                         4 /* n_points */);
-
-  projection_stack =
-    _cogl_framebuffer_get_projection_stack (framebuffer);
+  projection_stack = _cogl_framebuffer_get_projection_stack (framebuffer);
   cogl_matrix_stack_get (projection_stack, &projection);
-
-  cogl_graphene_matrix_transform_points (&projection,
-                                         3, /* n_components */
-                                         sizeof (float) * 4, /* stride_in */
-                                         poly, /* points_in */
-                                         /* strideout */
-                                         sizeof (float) * 4,
-                                         poly, /* points_out */
-                                         4 /* n_points */);
+  for (i = 0; i < 4; i++)
+    {
+      float *p = &poly[4 * i];
+      cogl_graphene_matrix_project_point (&modelview, &p[0], &p[1], &p[2], &p[3]);
+      cogl_graphene_matrix_project_point (&projection, &p[0], &p[1], &p[2], &p[3]);
+    }
 
 /* Scale from OpenGL normalized device coordinates (ranging from -1 to 1)
  * to Cogl window/framebuffer coordinates (ranging from 0 to buffer-size) with
@@ -1787,7 +1812,7 @@ try_checking_point_hits_entry_after_clipping (CoglFramebuffer *framebuffer,
         return FALSE;
 
       software_clip_entry (entry, vertices, &clip_bounds);
-      entry_to_screen_polygon (framebuffer, entry, vertices, poly);
+      _cogl_journal_entry_to_screen_polygon (framebuffer, entry, vertices, poly);
 
       *hit = _cogl_util_point_in_screen_poly (x, y, poly, sizeof (float) * 4, 4);
       return TRUE;
@@ -1847,7 +1872,7 @@ _cogl_journal_try_read_pixel (CoglJournal *journal,
       uint8_t *pixel;
       g_autoptr (GError) ignore_error = NULL;
 
-      entry_to_screen_polygon (framebuffer, entry, vertices, poly);
+      _cogl_journal_entry_to_screen_polygon (framebuffer, entry, vertices, poly);
 
       if (!_cogl_util_point_in_screen_poly (x, y, poly, sizeof (float) * 4, 4))
         continue;

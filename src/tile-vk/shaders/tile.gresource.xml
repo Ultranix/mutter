@@ -1,0 +1,8 @@
+<gresources>
+  <gresource prefix="/org/gnome/mutter/tile-vk">
+    <file>blur.comp</file>
+    <file>composite.vert</file>
+    <file>composite.frag</file>
+    <file>composite_async.comp</file>
+  </gresource>
+</gresources>

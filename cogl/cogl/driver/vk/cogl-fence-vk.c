@@ -76,6 +76,8 @@ reset_binary (CoglVkFenceTicket *ticket)
 static void
 free_transient_buffers (CoglVkFenceTicket *ticket)
 {
+  g_clear_pointer (&ticket->tile_batches, g_ptr_array_unref);
+  g_clear_pointer (&ticket->tile_blur_sets, g_ptr_array_unref);
   if (!ticket->transient_buffers)
     return;
 
