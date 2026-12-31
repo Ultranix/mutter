@@ -74,12 +74,19 @@ typedef struct
 typedef struct
 {
   uint64_t time_us;
+  int32_t dx_value120;
+  int32_t dy_value120;
+  ClutterScrollSource scroll_source;
+} MetaVirtualEventScrollDiscrete;
+
+typedef struct
+{
+  uint64_t time_us;
   double dx;
   double dy;
-  ClutterScrollDirection direction;
   ClutterScrollSource scroll_source;
   ClutterScrollFinishFlags finish_flags;
-} MetaVirtualEventScroll;
+} MetaVirtualEventScrollContinuous;
 
 typedef struct
 {
@@ -663,56 +670,23 @@ meta_virtual_input_device_native_notify_keyval (ClutterVirtualInputDevice *virtu
   g_object_unref (task);
 }
 
-static void
-direction_to_discrete (ClutterScrollDirection direction,
-                       double                *discrete_dx,
-                       double                *discrete_dy)
-{
-  switch (direction)
-    {
-    case CLUTTER_SCROLL_UP:
-      *discrete_dx = 0.0;
-      *discrete_dy = -1.0;
-      break;
-    case CLUTTER_SCROLL_DOWN:
-      *discrete_dx = 0.0;
-      *discrete_dy = 1.0;
-      break;
-    case CLUTTER_SCROLL_LEFT:
-      *discrete_dx = -1.0;
-      *discrete_dy = 0.0;
-      break;
-    case CLUTTER_SCROLL_RIGHT:
-      *discrete_dx = 1.0;
-      *discrete_dy = 0.0;
-      break;
-    case CLUTTER_SCROLL_SMOOTH:
-      g_assert_not_reached ();
-      break;
-    }
-}
-
 static gboolean
-notify_discrete_scroll_in_impl (GTask *task)
+notify_scroll_discrete_in_impl (GTask *task)
 {
   MetaVirtualInputDeviceNative *virtual_native =
     g_task_get_source_object (task);
   MetaSeatNative *seat_native =
     meta_virtual_input_device_native_get_seat_native (virtual_native);
   MetaSeatImpl *seat = seat_native->impl;
-  MetaVirtualEventScroll *event = g_task_get_task_data (task);
-  double discrete_dx = 0.0, discrete_dy = 0.0;
+  MetaVirtualEventScrollDiscrete *event = g_task_get_task_data (task);
 
   if (event->time_us == CLUTTER_CURRENT_TIME)
     event->time_us = g_get_monotonic_time ();
 
-  direction_to_discrete (event->direction, &discrete_dx, &discrete_dy);
-
-  meta_seat_impl_notify_discrete_scroll_in_impl (seat,
+  meta_seat_impl_notify_scroll_discrete_in_impl (seat,
                                                  virtual_native->impl_state->device,
                                                  event->time_us,
-                                                 discrete_dx * 120.0,
-                                                 discrete_dy * 120.0,
+                                                 event->dx_value120, event->dy_value120,
                                                  event->scroll_source);
 
   g_task_return_boolean (task, TRUE);
@@ -720,12 +694,13 @@ notify_discrete_scroll_in_impl (GTask *task)
 }
 
 static void
-meta_virtual_input_device_native_notify_discrete_scroll (ClutterVirtualInputDevice *virtual_device,
+meta_virtual_input_device_native_notify_scroll_discrete (ClutterVirtualInputDevice *virtual_device,
                                                          uint64_t                   time_us,
-                                                         ClutterScrollDirection     direction,
+                                                         int32_t                    dx_value120,
+                                                         int32_t                    dy_value120,
                                                          ClutterScrollSource        scroll_source)
 {
-  MetaVirtualEventScroll *event;
+  MetaVirtualEventScrollDiscrete *event;
   MetaVirtualInputDeviceNative *virtual_native =
     META_VIRTUAL_INPUT_DEVICE_NATIVE (virtual_device);
   MetaSeatNative *seat_native =
@@ -734,15 +709,16 @@ meta_virtual_input_device_native_notify_discrete_scroll (ClutterVirtualInputDevi
 
   g_return_if_fail (virtual_native->impl_state != NULL);
 
-  event = g_new0 (MetaVirtualEventScroll, 1);
+  event = g_new0 (MetaVirtualEventScrollDiscrete, 1);
   event->time_us = time_us;
-  event->direction = direction;
+  event->dx_value120 = dx_value120;
+  event->dy_value120 = dy_value120;
   event->scroll_source = scroll_source;
 
   task = g_task_new (virtual_device, NULL, NULL, NULL);
   g_task_set_task_data (task, event, g_free);
   meta_seat_impl_run_input_task (seat_native->impl, task,
-                                 (GSourceFunc) notify_discrete_scroll_in_impl);
+                                 (GSourceFunc) notify_scroll_discrete_in_impl);
   g_object_unref (task);
 }
 
@@ -754,14 +730,14 @@ notify_scroll_continuous_in_impl (GTask *task)
   MetaSeatNative *seat_native =
     meta_virtual_input_device_native_get_seat_native (virtual_native);
   MetaSeatImpl *seat = seat_native->impl;
-  MetaVirtualEventScroll *event = g_task_get_task_data (task);
+  MetaVirtualEventScrollContinuous *event = g_task_get_task_data (task);
 
   if (event->time_us == CLUTTER_CURRENT_TIME)
     event->time_us = g_get_monotonic_time ();
 
   if (event->scroll_source == CLUTTER_SCROLL_SOURCE_WHEEL)
     {
-      meta_seat_impl_notify_discrete_scroll_in_impl (seat,
+      meta_seat_impl_notify_scroll_discrete_in_impl (seat,
                                                      virtual_native->impl_state->device,
                                                      event->time_us,
                                                      event->dx * (120.0 / 10.0),
@@ -790,7 +766,7 @@ meta_virtual_input_device_native_notify_scroll_continuous (ClutterVirtualInputDe
                                                            ClutterScrollSource        scroll_source,
                                                            ClutterScrollFinishFlags   finish_flags)
 {
-  MetaVirtualEventScroll *event;
+  MetaVirtualEventScrollContinuous *event;
   MetaVirtualInputDeviceNative *virtual_native =
     META_VIRTUAL_INPUT_DEVICE_NATIVE (virtual_device);
   MetaSeatNative *seat_native =
@@ -799,7 +775,7 @@ meta_virtual_input_device_native_notify_scroll_continuous (ClutterVirtualInputDe
 
   g_return_if_fail (virtual_native->impl_state != NULL);
 
-  event = g_new0 (MetaVirtualEventScroll, 1);
+  event = g_new0 (MetaVirtualEventScrollContinuous, 1);
   event->time_us = time_us;
   event->dx = dx;
   event->dy = dy;
@@ -1123,7 +1099,7 @@ meta_virtual_input_device_native_class_init (MetaVirtualInputDeviceNativeClass *
   virtual_input_device_class->notify_button = meta_virtual_input_device_native_notify_button;
   virtual_input_device_class->notify_key = meta_virtual_input_device_native_notify_key;
   virtual_input_device_class->notify_keyval = meta_virtual_input_device_native_notify_keyval;
-  virtual_input_device_class->notify_discrete_scroll = meta_virtual_input_device_native_notify_discrete_scroll;
+  virtual_input_device_class->notify_scroll_discrete = meta_virtual_input_device_native_notify_scroll_discrete;
   virtual_input_device_class->notify_scroll_continuous = meta_virtual_input_device_native_notify_scroll_continuous;
   virtual_input_device_class->notify_touch_down = meta_virtual_input_device_native_notify_touch_down;
   virtual_input_device_class->notify_touch_motion = meta_virtual_input_device_native_notify_touch_motion;

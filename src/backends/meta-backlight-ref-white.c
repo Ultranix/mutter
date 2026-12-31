@@ -24,14 +24,12 @@
 #include "backends/meta-backend-private.h"
 #include "backends/meta-color-device.h"
 #include "backends/meta-color-manager.h"
-#include "backends/meta-monitor-private.h"
 #include "mtk/mtk.h"
 
 struct _MetaBacklightRefWhite
 {
   MetaBacklight parent;
 
-  MetaMonitor *monitor;
   GTask *pending_task;
   guint change_ref_white_handle_id;
 };
@@ -47,9 +45,13 @@ set_factor (MetaBacklightRefWhite *backlight_ref_white,
   MetaBacklight *backlight = META_BACKLIGHT (backlight_ref_white);
   MetaBackend *backend = meta_backlight_get_backend (backlight);
   MetaColorManager *color_manager = meta_backend_get_color_manager (backend);
-  MetaMonitor *monitor = backlight_ref_white->monitor;
-  MetaColorDevice *color_device =
-    meta_color_manager_get_color_device (color_manager, monitor);
+  MetaMonitor *monitor = meta_backlight_get_monitor (backlight);
+  MetaColorDevice *color_device;
+
+  if (!monitor)
+    return;
+
+  color_device = meta_color_manager_get_color_device (color_manager, monitor);
 
   meta_color_device_set_reference_luminance_factor (color_device, factor);
 }
@@ -60,9 +62,13 @@ get_factor (MetaBacklightRefWhite *backlight_ref_white)
   MetaBacklight *backlight = META_BACKLIGHT (backlight_ref_white);
   MetaBackend *backend = meta_backlight_get_backend (backlight);
   MetaColorManager *color_manager = meta_backend_get_color_manager (backend);
-  MetaMonitor *monitor = backlight_ref_white->monitor;
-  MetaColorDevice *color_device =
-    meta_color_manager_get_color_device (color_manager, monitor);
+  MetaMonitor *monitor = meta_backlight_get_monitor (backlight);
+  MetaColorDevice *color_device;
+
+  if (!monitor)
+    return 1.0f;
+
+  color_device = meta_color_manager_get_color_device (color_manager, monitor);
 
   return meta_color_device_get_reference_luminance_factor (color_device);
 }
@@ -116,11 +122,18 @@ meta_backlight_ref_white_set_brightness (MetaBacklight       *backlight,
 }
 
 static void
-meta_backlight_ref_white_dispose (GObject *object)
+meta_backlight_ref_white_assign (MetaBacklight *backlight,
+                                 MetaMonitor   *monitor)
 {
   MetaBacklightRefWhite *backlight_ref_white =
-    META_BACKLIGHT_REF_WHITE (object);
+    META_BACKLIGHT_REF_WHITE (backlight);
+  MetaBacklightClass *parent_class;
+  int brightness;
 
+  parent_class = META_BACKLIGHT_CLASS (meta_backlight_ref_white_parent_class);
+  parent_class->assign (backlight, monitor);
+
+  /* Any brightness change pending for a previous assignment is void. */
   g_clear_handle_id (&backlight_ref_white->change_ref_white_handle_id,
                      mtk_source_remove);
 
@@ -132,9 +145,11 @@ meta_backlight_ref_white_dispose (GObject *object)
       g_clear_object (&backlight_ref_white->pending_task);
     }
 
-  backlight_ref_white->monitor = NULL;
+  if (!monitor)
+    return;
 
-  G_OBJECT_CLASS (meta_backlight_ref_white_parent_class)->dispose (object);
+  brightness = (int) (get_factor (backlight_ref_white) * 100);
+  meta_backlight_update_brightness_target (backlight, brightness);
 }
 
 static int
@@ -150,14 +165,12 @@ meta_backlight_ref_white_set_brightness_finish (MetaBacklight  *backlight,
 static void
 meta_backlight_ref_white_class_init (MetaBacklightRefWhiteClass *klass)
 {
-  GObjectClass *object_class = G_OBJECT_CLASS (klass);
   MetaBacklightClass *backlight_class = META_BACKLIGHT_CLASS (klass);
-
-  object_class->dispose = meta_backlight_ref_white_dispose;
 
   backlight_class->set_brightness = meta_backlight_ref_white_set_brightness;
   backlight_class->set_brightness_finish =
     meta_backlight_ref_white_set_brightness_finish;
+  backlight_class->assign = meta_backlight_ref_white_assign;
 }
 
 static void
@@ -176,15 +189,12 @@ meta_backlight_ref_white_new (MetaBackend *backend,
   backlight = g_object_new (META_TYPE_BACKLIGHT_REF_WHITE,
                             "backend", backend,
                             "name", meta_monitor_get_connector (monitor),
+                            "monitor", monitor,
                             "brightness-min", 10,
                             "brightness-max", 210,
                             "content-adaptive-min", content_adaptive_min,
                             "content-adaptive-max", content_adaptive_max,
                             NULL);
-  backlight->monitor = monitor;
-
-  meta_backlight_update_brightness_target (META_BACKLIGHT (backlight),
-                                           (int)(get_factor (backlight) * 100));
 
   return g_steal_pointer (&backlight);
 }

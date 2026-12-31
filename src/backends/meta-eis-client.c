@@ -575,49 +575,19 @@ handle_scroll_discrete (MetaEisClient    *client,
 {
   struct eis_device *eis_device = eis_event_get_device (event);
   MetaEisDevice *device = eis_device_get_user_data (eis_device);
-  int dx, dy;
+  int32_t dx_value120, dy_value120;
 
-  /* FIXME: need to handle the remainders here for high-resolution scrolling */
-  dx = eis_event_scroll_get_discrete_dx (event) / 120;
-  dy = eis_event_scroll_get_discrete_dy (event) / 120;
+  dx_value120 = eis_event_scroll_get_discrete_dx (event);
+  dy_value120 = eis_event_scroll_get_discrete_dy (event);
 
-  /* Intentionally interleaved */
-  while (dx || dy)
-    {
-      if (dx > 0)
-        {
-          clutter_virtual_input_device_notify_discrete_scroll (device->device,
-                                                               g_get_monotonic_time (),
-                                                               CLUTTER_SCROLL_RIGHT,
-                                                               CLUTTER_SCROLL_SOURCE_WHEEL);
-          dx--;
-        }
-      else if (dx < 0)
-        {
-          clutter_virtual_input_device_notify_discrete_scroll (device->device,
-                                                               g_get_monotonic_time (),
-                                                               CLUTTER_SCROLL_LEFT,
-                                                               CLUTTER_SCROLL_SOURCE_WHEEL);
-          dx++;
-        }
+  if (dx_value120 == 0 && dy_value120 == 0)
+    return;
 
-      if (dy > 0)
-        {
-          clutter_virtual_input_device_notify_discrete_scroll (device->device,
-                                                               g_get_monotonic_time (),
-                                                               CLUTTER_SCROLL_DOWN,
-                                                               CLUTTER_SCROLL_SOURCE_WHEEL);
-          dy--;
-        }
-      else if (dy < 0)
-        {
-          clutter_virtual_input_device_notify_discrete_scroll (device->device,
-                                                               g_get_monotonic_time (),
-                                                               CLUTTER_SCROLL_UP,
-                                                               CLUTTER_SCROLL_SOURCE_WHEEL);
-          dy++;
-        }
-    }
+  clutter_virtual_input_device_notify_scroll_discrete (device->device,
+                                                       g_get_monotonic_time (),
+                                                       dx_value120,
+                                                       dy_value120,
+                                                       CLUTTER_SCROLL_SOURCE_WHEEL);
 }
 
 static void
